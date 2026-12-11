@@ -53,3 +53,47 @@ grep -l pwm-beeper /sys/class/input/input*/name
 ```
 
 Write an `EV_SND` event with the code `SND_TONE` and the frequency in Hz as the value to its `/dev/input/eventN` file. The value 0 stops the tone. The tones of `aiy-patterns` and the tones of a program go to the same buzzer, so the last one wins.
+
+## MIDI synth
+
+The `aiy-patterns` driver registers an ALSA card `AIY Buzzer` with one MIDI output port. The port plays notes on the buzzer. No daemon is necessary.
+
+```bash
+aplaymidi -l                     # find the port, for example 24:0
+aplaymidi -p 24:0 song.mid
+amidi -l                         # raw MIDI device, for example hw:1,0,0
+amidi -p hw:1,0,0 -S '90 45 64'  # note on A4
+amidi -p hw:1,0,0 -S '80 45 00'  # note off
+```
+
+`aplaymidi` uses the sequencer client of the module `snd-seq-midi`. The driver loads it (`softdep`).
+
+The buzzer plays one note at a time. The driver does these steps:
+
+- Note on and note off: the frequency is in equal temperament, with A4 (note 69) at 440 Hz.
+- Notes below 100 Hz go up by octaves, and notes above 6000 Hz go down by octaves. Thus a bass line stays audible.
+- Pitch bend: plus or minus 2 semitones.
+- Controllers 120 (all sound off) and 123 (all notes off) stop the notes. Controller 121 resets the pitch bend. The system reset byte `FF` resets all.
+- Channel 10 (drums) is ignored.
+- Velocity does not change the volume. `pwm-beeper` always uses a duty cycle of 50 %.
+
+When the last program closes the port, the buzzer stops.
+
+### Module options
+
+These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
+
+| Option | Values | Default | Effect |
+| :--- | :--- | :--- | :--- |
+| `midi_mode` | `highest`, `last`, `arpeggio` | `highest` | The note that sounds when notes overlap: the highest note, the last note, or each held note in turn |
+| `midi_arpeggio_ms` | 10 to 200 | 30 | The time of each note in `arpeggio` mode |
+| `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
+| `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
+
+For a song with many tracks, use `midi_channel` to play only the melody track, or `midi_mode=highest` to play the top note of all tracks.
+
+### Timing
+
+A tone change reaches GPIO22 approximately 2 ms after the event (measured on a Pi Zero, with outliers to 12 ms). An arpeggio step of less than 10 ms does not sound as separate notes.
+
+The tones of the MIDI port, the sound patterns and other programs go to the same buzzer, so the last one wins.

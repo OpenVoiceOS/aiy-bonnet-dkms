@@ -1422,5 +1422,5 @@ static void __exit aiy_exit(void)
 module_exit(aiy_exit);
 
 MODULE_DESCRIPTION("Light and tone patterns for the Google AIY Vision Bonnet button LED and buzzer");
-MODULE_SOFTDEP("pre: leds-ktd202x");
+MODULE_SOFTDEP("pre: leds-ktd202x post: snd-seq-midi");
 MODULE_LICENSE("Dual MIT/GPL");
