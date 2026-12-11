@@ -1242,6 +1242,11 @@ static void aiy_midi_free(struct snd_card *card)
 	aiy_send_tone(0);
 }
 
+static void aiy_midi_card_free(void *card)
+{
+	snd_card_free(card);
+}
+
 static int aiy_midi_probe(struct device *dev)
 {
 	struct snd_rawmidi *rmidi;
@@ -1249,7 +1254,14 @@ static int aiy_midi_probe(struct device *dev)
 	struct aiy_midi *m;
 	int ret;
 
-	ret = snd_devm_card_new(dev, midi_index, "AIYBuzzer", THIS_MODULE, sizeof(*m), &card);
+	/*
+	 * No parent device: the card directory "sound" would clash with the
+	 * attribute "sound" of this device.
+	 */
+	ret = snd_card_new(NULL, midi_index, "AIYBuzzer", THIS_MODULE, sizeof(*m), &card);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, aiy_midi_card_free, card);
 	if (ret)
 		return ret;
 	m = card->private_data;
