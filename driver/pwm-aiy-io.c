@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * AIY GPIO/PWM Driver
+ *
+ * Author: Henry Herman <henryherman@google.com>
+ *         Copyright 2017
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * version 2 as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ */
+
+#include "aiy-io.h"
+#include <linux/err.h>
+#include <linux/i2c.h>
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/pwm.h>
+
+#define AIY_PWM_PIN_COUNT 4
+
+#define AIY_PWM_8BIT_TIMER_CLK_FREQ (48000000 / 16)
+#define AIY_PWM_NANO_SEC 1000000000
+#define AIY_PWM_MAX_CAP 0xFF
+#define AIY_50Hz_PERIOD_NS 20000000
+
+static const uint8_t pwm_map[] = {
+	AIY_GPIO_PIN_PA04_OFFSET,
+	AIY_GPIO_PIN_PA05_OFFSET,
+	AIY_GPIO_PIN_PA10_OFFSET,
+	AIY_GPIO_PIN_PA11_OFFSET,
+};
+
+static const uint8_t base_address_map[] = {
+	AIY_REG_PWM_PA04_BASE,
+	AIY_REG_PWM_PA05_BASE,
+	AIY_REG_PWM_PA10_BASE,
+	AIY_REG_PWM_PA11_BASE,
+};
+
+static const uint8_t prescaler_address_map[] = {
+	AIY_REG_PWM0_PRESCALER,
+	AIY_REG_PWM0_PRESCALER,
+	AIY_REG_PWM1_PRESCALER,
+	AIY_REG_PWM1_PRESCALER,
+};
+
+static inline struct aiy_io_i2c *to_aiy(struct pwm_chip *pwm_chip) {
+	return pwmchip_get_drvdata(pwm_chip);
+}
+
+static int aiy_calculate_8bit_settings(struct pwm_chip *chip,
+				       unsigned long long duty_ns,
+				       unsigned long long period_ns,
+				       uint16_t *period_cyc, uint16_t *duty_cyc,
+				       uint8_t *prescaler_index)
+{
+	/* ATSAMDO9 Timer only supports specifice prescaler values. */
+	const int prescalers[] = {1, 2, 4, 8, 16, 64, 256, 1024, 0};
+	const int prescaler_count = 9;
+	unsigned long long period_cycles = period_ns;
+	unsigned long long scaled_period_cycles = period_cycles;
+	unsigned long long duty_cycles = duty_ns;
+	unsigned long long scaled_duty_cycles = duty_cycles;
+	int i;
+	period_cycles *= AIY_PWM_8BIT_TIMER_CLK_FREQ;
+	do_div(period_cycles, AIY_PWM_NANO_SEC);
+	duty_cycles *= AIY_PWM_8BIT_TIMER_CLK_FREQ;
+	do_div(duty_cycles, AIY_PWM_NANO_SEC);
+	dev_dbg(pwmchip_parent(chip), "Period cycles %llu, duty cycles %llu\n",
+		period_cycles, duty_cycles);
+
+	/* Calculate the prescaler then the duty cycle and period in cycles */
+	/* Period and duty cycle can only be controlled in 8 bit mode. */
+	*prescaler_index = 0xFF;
+	for (i = 0; i < prescaler_count; i++) {
+		int prescaler = prescalers[i];
+		if (prescaler == 0) {
+			dev_err(pwmchip_parent(chip),
+				"Prescaler exceeds the maximum value\n");
+			return -EINVAL;
+		}
+		scaled_period_cycles = period_cycles;
+		scaled_duty_cycles = duty_cycles;
+		do_div(scaled_period_cycles, prescaler);
+		if (scaled_period_cycles < AIY_PWM_MAX_CAP) {
+			*prescaler_index = i;
+			if (scaled_period_cycles == 0) {
+				dev_warn(pwmchip_parent(chip),
+					 "Selected PWM Period too small.\n");
+				return -EINVAL;
+			}
+			*period_cyc = (uint16_t)scaled_period_cycles - 1;
+			do_div(scaled_duty_cycles, prescaler);
+			*duty_cyc = (uint16_t)scaled_duty_cycles;
+			dev_dbg(pwmchip_parent(chip),
+				"Prescaler selected %d, period selected %llu, "
+				"duty cycle "
+				"selected %llu\n",
+				prescaler, scaled_period_cycles,
+				scaled_duty_cycles);
+			break;
+		}
+	}
+	return 0;
+}
+
+static int aiy_calculate_16bit_settings(struct pwm_chip *chip,
+					unsigned long long duty_ns,
+					uint16_t *duty_cyc)
+{
+	unsigned long long nano_sec_per_cycle = AIY_50Hz_PERIOD_NS;
+	unsigned long long duty_cycles = duty_ns;
+	/* Atsamd09 does not support changes to period in 16-bit mode */
+	/* Use 16-bit mode to support higher resolution for controlling servos,
+	 * when period is 20ms */
+	do_div(nano_sec_per_cycle, (1 << 16) - 1);
+	do_div(duty_cycles, nano_sec_per_cycle);
+	if (duty_cycles > ((1 << 16) - 1)) {
+		*duty_cyc = (1 << 16) - 1;
+	} else {
+		*duty_cyc = duty_cycles;
+	}
+	dev_dbg(pwmchip_parent(chip), "Duty cycles %d\n", *duty_cyc);
+	return 0;
+}
+
+static int aiy_pwm_request(struct pwm_chip *chip, struct pwm_device *pwm)
+{
+	int err;
+	const int offset = pwm_map[pwm->hwpwm];
+	struct aiy_io_i2c *aiy = to_aiy(chip);
+
+	dev_dbg(pwmchip_parent(chip), "PWM request for pin %d (offset=%d)\n", pwm->hwpwm,
+		offset);
+	err = aiy_io_request_pin(aiy, offset, AIY_PIN_OPTION_USED_PWM);
+	if (err < 0) {
+		dev_err(pwmchip_parent(chip),
+			"PWM request for pin %d (offset=%d) failed: %d\n",
+			pwm->hwpwm, offset, err);
+	}
+	return err;
+}
+
+static void aiy_pwm_free(struct pwm_chip *chip, struct pwm_device *pwm)
+{
+	const int offset = pwm_map[pwm->hwpwm];
+	struct aiy_io_i2c *aiy = to_aiy(chip);
+
+	dev_dbg(pwmchip_parent(chip), "PWM free pin %d (offset=%d).\n", pwm->hwpwm,
+		offset);
+
+	if (regmap_write(aiy->regmap, AIY_REG_GPIO_BASE_MODE + offset,
+			 AIY_GPIO_MODE_INPUT_HIZ) < 0)
+		dev_err(pwmchip_parent(chip), "Cannot set HIZ mode for pin %d.\n", offset);
+
+	if (aiy_io_free_pin(aiy, offset, AIY_PIN_OPTION_USED_PWM) < 0)
+		dev_err(pwmchip_parent(chip), "Cannot free PWM pin %d.\n", offset);
+}
+
+static int aiy_pwm_write_setting(struct pwm_chip *chip, unsigned int hwpwm,
+				 uint8_t prescaler, uint16_t duty,
+				 uint16_t period)
+{
+	int err;
+	struct aiy_io_i2c *aiy = to_aiy(chip);
+	const uint8_t base_address = base_address_map[hwpwm];
+	const uint8_t prescaler_address = prescaler_address_map[hwpwm];
+
+	err = regmap_bulk_write(aiy->regmap,
+			       base_address + AIY_REG_DUTY_CYCLE_OFFSET,
+			       (void *)&duty, sizeof(duty));
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to set PWM duty cycle.");
+		return -EINVAL;
+	}
+
+	err = regmap_bulk_write(aiy->regmap,
+				base_address + AIY_REG_PERIOD_OFFSET,
+				(void *)&period, sizeof(period));
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to set PWM period.");
+		return -EINVAL;
+	}
+
+	err = regmap_write(aiy->regmap, prescaler_address, prescaler);
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to set PWM prescaler.");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int aiy_pwm_8bit_config(struct pwm_chip *chip, struct pwm_device *pwm,
+			       int duty_ns, int period_ns)
+{
+	int err;
+	uint8_t prescaler_value;
+	uint16_t period_value = 0;
+	uint16_t duty_value = 0;
+
+	dev_dbg(pwmchip_parent(chip), "PWM config duty: %d, period: %d.\n", duty_ns,
+		period_ns);
+
+	err = aiy_calculate_8bit_settings(chip, duty_ns, period_ns,
+					  &period_value, &duty_value,
+					  &prescaler_value);
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to calculate PWM settings.");
+		return -EINVAL;
+	}
+
+	err = aiy_pwm_write_setting(chip, pwm->hwpwm, prescaler_value,
+				    duty_value, period_value);
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to write PWM setting.");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int aiy_pwm_16bit_config(struct pwm_chip *chip, struct pwm_device *pwm,
+				int duty_ns, int period_ns)
+{
+	int err;
+	uint16_t duty_value;
+	/* In 16-bit mode PWM only supports changing duty cycle */
+	/* 16 bit mode is selected when period is set to 20ms */
+
+	dev_dbg(pwmchip_parent(chip), "Servo config duty: %d, period: %d.\n", duty_ns,
+		period_ns);
+
+	err = aiy_calculate_16bit_settings(chip, duty_ns, &duty_value);
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to calculate PWM settings.");
+		return -EINVAL;
+	}
+
+	err = aiy_pwm_write_setting(chip, pwm->hwpwm, 0, duty_value, 0);
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to write PWM setting.");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int aiy_pwm_config(struct pwm_chip *chip, struct pwm_device *pwm,
+			  int duty_ns, int period_ns)
+{
+	int err;
+	const int pin_offset = pwm_map[pwm->hwpwm];
+	struct aiy_io_i2c *aiy = to_aiy(chip);
+	enum aiy_gpio_mode selected_mode = AIY_GPIO_MODE_PWM;
+
+	dev_dbg(pwmchip_parent(chip), "PWM config duty: %d, period: %d.\n", duty_ns,
+		period_ns);
+
+	if (pwm->state.enabled) {
+		/* Disable PWM mode if necessary before reconfiguring. */
+		err = regmap_write(aiy->regmap,
+				   AIY_REG_GPIO_BASE_MODE + pin_offset,
+				   AIY_GPIO_MODE_UPDATE);
+	}
+
+	/* Use 16bit mode to support higher resolution PWM */
+	/* 16 bit mode is activated when period is 20msec */
+	if (period_ns == AIY_50Hz_PERIOD_NS) {
+		err = aiy_pwm_16bit_config(chip, pwm, duty_ns, period_ns);
+		selected_mode = AIY_GPIO_MODE_SERVO;
+	} else {
+		/* All other periods use 8 bit mode */
+		err = aiy_pwm_8bit_config(chip, pwm, duty_ns, period_ns);
+	}
+
+	if (err != 0) {
+		dev_dbg(pwmchip_parent(chip), "Failed to configure PWM\n");
+		return -EINVAL;
+	}
+
+	if (pwm->state.enabled) {
+		/* Reset correct PWM mode if necessary. */
+		err = regmap_write(aiy->regmap,
+				   AIY_REG_GPIO_BASE_MODE + pin_offset,
+				   selected_mode);
+	}
+
+	return err;
+}
+
+static int aiy_pwm_enable(struct pwm_chip *chip, struct pwm_device *pwm,
+			  u64 period_ns)
+{
+	int err;
+	const int pin_offset = pwm_map[pwm->hwpwm];
+	struct aiy_io_i2c *aiy = to_aiy(chip);
+	enum aiy_gpio_mode selected_mode = AIY_GPIO_MODE_PWM;
+
+	/* Select correct mode if period is 20 msec */
+	if (period_ns == AIY_50Hz_PERIOD_NS) {
+		dev_dbg(pwmchip_parent(chip), "SERVO enable.\n");
+		selected_mode = AIY_GPIO_MODE_SERVO;
+	} else {
+		dev_dbg(pwmchip_parent(chip), "PWM enable.\n");
+	}
+
+	err = regmap_write(aiy->regmap, AIY_REG_GPIO_BASE_MODE + pin_offset,
+			   selected_mode);
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to enable PWM.");
+	}
+	return err;
+}
+
+static void aiy_pwm_disable(struct pwm_chip *chip, struct pwm_device *pwm)
+{
+	int err;
+	const int pin_offset = pwm_map[pwm->hwpwm];
+	struct aiy_io_i2c *aiy = to_aiy(chip);
+
+	dev_dbg(pwmchip_parent(chip), "PWM %d disable.\n", pwm->hwpwm);
+
+	/* Set pin to HIZ when pwm is disabled */
+	err = regmap_write(aiy->regmap, AIY_REG_GPIO_BASE_MODE + pin_offset,
+			   AIY_GPIO_MODE_INPUT_HIZ);
+	if (err != 0) {
+		dev_err(pwmchip_parent(chip), "Failed to disable PWM %d.", pwm->hwpwm);
+	}
+}
+
+/* Replaces the removed .config/.enable/.disable callbacks. */
+static int aiy_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+			 const struct pwm_state *state)
+{
+	int err;
+	const bool was_enabled = pwm->state.enabled;
+
+	if (state->polarity != PWM_POLARITY_NORMAL)
+		return -EINVAL;
+
+	if (!state->enabled) {
+		if (was_enabled)
+			aiy_pwm_disable(chip, pwm);
+		return 0;
+	}
+
+	err = aiy_pwm_config(chip, pwm, state->duty_cycle, state->period);
+	if (err)
+		return err;
+	if (!was_enabled)
+		return aiy_pwm_enable(chip, pwm, state->period);
+	return 0;
+}
+
+static const struct pwm_ops aiy_pwm_ops = {
+	.request = aiy_pwm_request,
+	.free = aiy_pwm_free,
+	.apply = aiy_pwm_apply,
+};
+
+static int aiy_pwm_probe(struct platform_device *pdev)
+{
+	int err;
+	struct aiy_io_i2c *aiy = dev_get_drvdata(pdev->dev.parent);
+	struct pwm_chip *chip;
+
+	chip = devm_pwmchip_alloc(&pdev->dev, AIY_PWM_PIN_COUNT, 0);
+	if (IS_ERR(chip))
+		return PTR_ERR(chip);
+	chip->ops = &aiy_pwm_ops;
+	pwmchip_set_drvdata(chip, aiy);
+	platform_set_drvdata(pdev, chip);
+
+	err = pwmchip_add(chip);
+	if (err < 0) {
+		dev_err(&pdev->dev, "Failed to add pwm chip: %d\n", err);
+		return err;
+	}
+	dev_info(&pdev->dev, "Driver loaded\n");
+	return 0;
+}
+
+static void aiy_pwm_remove(struct platform_device *pdev)
+{
+	pwmchip_remove(platform_get_drvdata(pdev));
+	dev_info(&pdev->dev, "Driver removed\n");
+}
+
+static const struct of_device_id aiy_pwm_of_match[] = {
+	{.compatible = "google,pwm-aiy-io",},
+	{}
+};
+MODULE_DEVICE_TABLE(of, aiy_pwm_of_match);
+
+static const struct platform_device_id aiy_pwm_id_table[] = {
+	{"pwm-aiy-io",},
+	{},
+};
+MODULE_DEVICE_TABLE(platform, aiy_pwm_id_table);
+
+static struct platform_driver aiy_pwm_driver = {
+	.driver = {
+		.name = "pwm-aiy-io",
+		.of_match_table = of_match_ptr(aiy_pwm_of_match),
+	},
+	.probe = aiy_pwm_probe,
+	.remove = aiy_pwm_remove,
+	.id_table = aiy_pwm_id_table,
+};
+module_platform_driver(aiy_pwm_driver);
+
+MODULE_DESCRIPTION("AIY PWM Driver");
+MODULE_ALIAS("platform:pwm-aiy-io");
+MODULE_AUTHOR("Henry Herman <henryherman@google.com>");
+MODULE_AUTHOR("Dmitry Kovalev <dkovalev@google.com>");
+MODULE_LICENSE("GPL v2");
