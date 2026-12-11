@@ -807,7 +807,8 @@ static struct led_classdev *aiy_get_led(const char *name, struct module **owner)
 	list_for_each_entry(cdev, &leds_list, node) {
 		struct device *parent = cdev->dev->parent;
 
-		if (strcmp(cdev->name, name))
+		/* cdev->name is NULL for an LED registered with init_data; the device name is always set. */
+		if (strcmp(dev_name(cdev->dev), name))
 			continue;
 		if (parent && parent->driver && try_module_get(parent->driver->owner)) {
 			*owner = parent->driver->owner;
