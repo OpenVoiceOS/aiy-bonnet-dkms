@@ -117,7 +117,7 @@ static int ktd202x_get_register_by_name(const char* name)
  * The KTD202x series of chips do not handle i2c reads correctly. This driver
  * caches internal register states instead.
  */
-bool ktd202x_check_readable_register(struct device *dev, unsigned int reg) {
+static bool ktd202x_check_readable_register(struct device *dev, unsigned int reg) {
 	return false;
 }
 
@@ -274,8 +274,9 @@ static int ktd202x_reset(struct ktd202x_context *ctx)
 	return 0;
 }
 
-static void ktd202x_brightness_set(struct led_classdev *led_cdev,
-				   enum led_brightness brightness)
+/* Blocking: the regmap writes go over I2C and sleep. */
+static int ktd202x_brightness_set(struct led_classdev *led_cdev,
+				  enum led_brightness brightness)
 {
 	enum Reg4ChannelEnable state =
 		(brightness == LED_OFF) ? KTD202X_CHANNEL_OFF : KTD202X_CHANNEL_ON;
@@ -290,7 +291,7 @@ static void ktd202x_brightness_set(struct led_classdev *led_cdev,
 			"failed to update brightness for channel %d: 0x%x\n",
 			ch->channel_no,
 			ret);
-		return;
+		return ret;
 	}
 
 	ret = ktd202x_update_bits(context->regmap,
@@ -300,7 +301,9 @@ static void ktd202x_brightness_set(struct led_classdev *led_cdev,
 			"failed to set channel enable to 0x%x for channel %d\n",
 			state,
 			ch->channel_no);
+		return ret;
 	}
+	return 0;
 }
 
 static enum led_brightness ktd202x_brightness_get(struct led_classdev *led_cdev)
@@ -360,7 +363,7 @@ static int ktd202x_init(struct ktd202x_context *ctx)
 		ch->cdev.name = channel_names[i];
 		ch->cdev.brightness = LED_OFF;
 		ch->cdev.max_brightness = KTD202X_LED_MAX_BRIGHTNESS;
-		ch->cdev.brightness_set = ktd202x_brightness_set;
+		ch->cdev.brightness_set_blocking = ktd202x_brightness_set;
 		ch->cdev.brightness_get = ktd202x_brightness_get;
 
 		err = devm_led_classdev_register(&ctx->client->dev, &ch->cdev);
@@ -464,7 +467,7 @@ static ssize_t ktd202x_store_registers(struct device *dev,
 				       const char* buf, size_t count)
 {
 	struct ktd202x_context *ctx = dev_get_drvdata(dev);
-	struct reg_default parsed[128] = {0};
+	struct reg_default parsed[32] = {0};	/* "r=v;" takes at least 4 of the 128 characters */
 	char config[128 + 1] = {0};
 	char *str = config;
 	int result, i, n = 0;

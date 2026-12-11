@@ -1,0 +1,11 @@
+[Unit]
+Description=AIY button LED shutdown pattern
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target poweroff.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aiy-leds-pattern wipe ffa000 2000
+
+[Install]
+WantedBy=shutdown.target reboot.target halt.target poweroff.target

@@ -1,0 +1,12 @@
+# Let group gpio write the AIY bonnet LEDs and export the bonnet PWM channels.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="ktd202x:*", \
+  RUN+="/bin/chgrp gpio /sys%p/brightness /sys%p/trigger", \
+  RUN+="/bin/chmod g+w /sys%p/brightness /sys%p/trigger"
+ACTION=="add", SUBSYSTEM=="pwm", \
+  RUN+="/bin/chgrp gpio /sys%p/export /sys%p/unexport", \
+  RUN+="/bin/chmod g+w /sys%p/export /sys%p/unexport"
+
+# The pattern attributes exist only after the driver binds, so match the bind event.
+ACTION=="bind", SUBSYSTEM=="platform", DRIVER=="aiy-patterns", \
+  RUN+="/bin/chgrp gpio %S%p/pattern %S%p/pattern_color %S%p/pattern_color2 %S%p/pattern_brightness %S%p/pattern_value %S%p/pattern_period_ms %S%p/sound %S%p/sound_period_ms", \
+  RUN+="/bin/chmod g+w %S%p/pattern %S%p/pattern_color %S%p/pattern_color2 %S%p/pattern_brightness %S%p/pattern_value %S%p/pattern_period_ms %S%p/sound %S%p/sound_period_ms"

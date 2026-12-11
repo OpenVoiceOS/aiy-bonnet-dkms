@@ -248,7 +248,7 @@ done:
   return ret;
 }
 
-mmap_buffer_t* visionbonnet_find_mmap_buffer(visionbonnet_instance_t *instance,
+static mmap_buffer_t* visionbonnet_find_mmap_buffer(visionbonnet_instance_t *instance,
                                              unsigned long vm_pgoff) {
   mmap_buffer_t* buf = NULL;
   int i;
@@ -264,7 +264,7 @@ mmap_buffer_t* visionbonnet_find_mmap_buffer(visionbonnet_instance_t *instance,
   return buf;
 }
 
-mmap_buffer_t* visionbonnet_reserve_mmap_buffer(visionbonnet_instance_t *instance,
+static mmap_buffer_t* visionbonnet_reserve_mmap_buffer(visionbonnet_instance_t *instance,
                                                 struct vm_area_struct *vma) {
   mmap_buffer_t* buf = NULL;
   int i;
