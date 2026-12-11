@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Installs the AIY Vision Bonnet drivers with DKMS, the overlays, the udev rule,
 # the modprobe options and the systemd units. Run as root from the repository root.
 # Needs the packages dkms, device-tree-compiler and the headers of the running kernel.

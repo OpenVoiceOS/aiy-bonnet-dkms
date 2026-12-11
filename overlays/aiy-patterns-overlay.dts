@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
 // Light and tone patterns on the AIY Vision Bonnet button LED and buzzer.
 /dts-v1/;
 /plugin/;

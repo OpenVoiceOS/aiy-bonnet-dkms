@@ -33,4 +33,10 @@ See [docs/index.md](docs/index.md).
 
 The drivers `aiy-io-i2c`, `gpio-aiy-io`, `pwm-aiy-io`, `aiy-adc`, `leds-ktd202x`, `aiy-vision` and the bonnet overlays come from the Google AIY Projects driver tree for Raspberry Pi (`drivers-raspi`), Copyright 2017 Google. This repository ports them to Linux 6.12.
 
-All code is GPL-2.0. The firmware files are Google binaries and are not part of this repository ([Install](docs/install.md#firmware)).
+Licences:
+
+- The Google drivers and the bonnet overlays: GPL-2.0, as Google released them.
+- `aiy-patterns` and the `aiy-buzzer` and `aiy-patterns` overlays: MIT or GPL-2.0 (`Dual MIT/GPL`), at your choice.
+- The helper, the systemd units, the udev rule and the install scripts: MIT.
+
+The licence texts are in [LICENSES](LICENSES). The firmware files are Google binaries and are not part of this repository ([Install](docs/install.md#firmware)).

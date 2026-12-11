@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
 /*
  * Patterns for the Google AIY Vision Bonnet: light patterns on the RGB LED of
  * the arcade button and tone patterns on the buzzer.
@@ -995,4 +995,4 @@ module_exit(aiy_exit);
 
 MODULE_DESCRIPTION("Light and tone patterns for the Google AIY Vision Bonnet button LED and buzzer");
 MODULE_SOFTDEP("pre: leds-ktd202x");
-MODULE_LICENSE("GPL");
+MODULE_LICENSE("Dual MIT/GPL");

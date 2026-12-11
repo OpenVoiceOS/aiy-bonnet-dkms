@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Usage: aiy-leds-pattern PATTERN [RRGGBB [PERIOD_MS [VALUE [RRGGBB2]]]]
 #        aiy-leds-pattern stage TARGET
 #        aiy-leds-pattern sound SOUND [PERIOD_MS]
