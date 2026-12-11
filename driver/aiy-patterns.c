@@ -9,10 +9,14 @@
  * pwm-beeper on pwm-gpio (GPIO22, see aiy-buzzer-overlay.dts). The driver
  * sends tones to it through an input handle, so /dev/input stays usable.
  *
+ * The driver also registers an ALSA card with one MIDI output port that plays
+ * notes on the buzzer (see the MIDI section below).
+ *
  * The sysfs files and the pattern names are the same as in leds-sj201. The
  * ring patterns of leds-sj201 show the closest effect that one LED can make.
  */
 #include <linux/ctype.h>
+#include <linux/hrtimer.h>
 #include <linux/input.h>
 #include <linux/ktime.h>
 #include <linux/leds.h>
@@ -27,6 +31,8 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+#include <sound/core.h>
+#include <sound/rawmidi.h>
 
 /* Exported by the LED core (drivers/leds/leds.h), not in a public header. */
 extern struct rw_semaphore leds_list_lock;
@@ -118,6 +124,13 @@ struct aiy_patterns {
 	u32 sound_period_ms;
 	int tone;		/* the tone last sent, Hz */
 	ktime_t sound_start;
+	struct delayed_work stage_work;
+	unsigned long stages_queued;	/* bit i: stage i was written and waits */
+	int stage_shown;	/* index of the stage on the LED, -1 for none */
+	unsigned long stage_hold_end;	/* jiffies */
+	bool stage_idle_armed;
+	bool chirped;		/* the boot chirp played */
+	bool stopped;
 };
 
 /* The buzzer input handle; beeper_lock guards the pointer. */
@@ -775,7 +788,7 @@ static ssize_t sound_period_ms_store(struct device *dev, struct device_attribute
 /*
  * Boot and shutdown stages, written by the units aiy-stage@.service. A boot
  * stage changes the LED only while it shows a boot pattern, so a late stage
- * does not hide a state that userspace set.
+ * does not hide a state that userspace set. The stage index only grows.
  */
 static const struct {
 	const char *name;
@@ -792,6 +805,73 @@ static const struct {
 	{ "shutdown", PAT_WIPE, 0xffa000, 0x000000, 0, 2000, true },
 };
 
+#define STAGE_MULTI_USER	4
+#define STAGE_HOLD_MS		1500	/* each stage stays visible at least this long */
+#define STAGE_IDLE_MS		60000	/* no "ready" this long after multi-user: LED off */
+
+/* Caller holds p->lock. */
+static void aiy_show_stage(struct aiy_patterns *p, int i)
+{
+	p->stage_shown = i;
+	if (!stages[i].always && p->pattern != PAT_PULSE &&
+	    p->pattern != PAT_BREATHE && p->pattern != PAT_PROGRESS)
+		return;
+	if (p->pattern != stages[i].pattern) {
+		p->pattern = stages[i].pattern;
+		p->pattern_start = ktime_get();
+	}
+	p->color = stages[i].color;
+	p->color2 = stages[i].color2;
+	p->value = stages[i].value;
+	p->period_ms = stages[i].period_ms;
+	aiy_apply(p);
+}
+
+static unsigned long aiy_stage_delay(struct aiy_patterns *p)
+{
+	return time_after(p->stage_hold_end, jiffies) ? p->stage_hold_end - jiffies : 0;
+}
+
+/*
+ * Shows the queued stages in order and holds each STAGE_HOLD_MS, so that a
+ * fast boot still shows every stage. Without "ready" the LED goes off
+ * STAGE_IDLE_MS after multi-user.
+ */
+static void aiy_stage_next(struct work_struct *work)
+{
+	struct aiy_patterns *p = container_of(to_delayed_work(work), struct aiy_patterns,
+					      stage_work);
+	int i;
+
+	guard(mutex)(&p->lock);
+	if (p->stopped)
+		return;
+	if (p->stages_queued) {
+		if (aiy_stage_delay(p)) {
+			schedule_delayed_work(&p->stage_work, aiy_stage_delay(p));
+			return;
+		}
+		i = __ffs(p->stages_queued);
+		p->stages_queued &= ~BIT(i);
+		aiy_show_stage(p, i);
+		if (i == STAGE_MULTI_USER && !p->chirped && aiy_have_beeper()) {
+			/* One short chirp per boot when the system is up. */
+			p->chirped = true;
+			p->sound = SND_CHIRP;
+			p->sound_start = ktime_get();
+			mod_delayed_work(system_wq, &p->sound_work, 0);
+		}
+		p->stage_hold_end = jiffies + msecs_to_jiffies(STAGE_HOLD_MS);
+		schedule_delayed_work(&p->stage_work, msecs_to_jiffies(STAGE_HOLD_MS));
+	} else if (p->stage_shown == STAGE_MULTI_USER && !p->stage_idle_armed) {
+		p->stage_idle_armed = true;
+		schedule_delayed_work(&p->stage_work, msecs_to_jiffies(STAGE_IDLE_MS));
+	} else if (p->stage_shown == STAGE_MULTI_USER && p->pattern == PAT_PROGRESS) {
+		p->pattern = PAT_OFF;
+		aiy_apply(p);
+	}
+}
+
 static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
 			   const char *buf, size_t count)
 {
@@ -805,18 +885,20 @@ static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 
 	guard(mutex)(&p->lock);
-	if (!stages[i].always && p->pattern != PAT_PULSE &&
-	    p->pattern != PAT_BREATHE && p->pattern != PAT_PROGRESS)
+	if (stages[i].always) {
+		/* Shutdown shows at once and ends the queue. */
+		p->stages_queued = 0;
+		cancel_delayed_work(&p->stage_work);
+		aiy_show_stage(p, i);
 		return count;
-	if (p->pattern != stages[i].pattern) {
-		p->pattern = stages[i].pattern;
-		p->pattern_start = ktime_get();
 	}
-	p->color = stages[i].color;
-	p->color2 = stages[i].color2;
-	p->value = stages[i].value;
-	p->period_ms = stages[i].period_ms;
-	return aiy_apply(p) ?: count;
+	/* Stages only move forward. */
+	if (i > p->stage_shown) {
+		p->stages_queued |= BIT(i);
+		p->stage_idle_armed = false;
+		mod_delayed_work(system_wq, &p->stage_work, aiy_stage_delay(p));
+	}
+	return count;
 }
 
 static DEVICE_ATTR_RW(pattern);
@@ -883,9 +965,11 @@ static void aiy_stop(void *data)
 	struct aiy_patterns *p = data;
 
 	scoped_guard(mutex, &p->lock) {
+		p->stopped = true;
 		p->pattern = PAT_OFF;
 		p->sound = SND_OFF;
 	}
+	cancel_delayed_work_sync(&p->stage_work);
 	cancel_delayed_work_sync(&p->pattern_work);
 	cancel_delayed_work_sync(&p->sound_work);
 	guard(mutex)(&p->lock);
@@ -894,6 +978,296 @@ static void aiy_stop(void *data)
 	aiy_show(p, 0);
 	aiy_send_tone(0);
 	p->tone = 0;
+}
+
+/*
+ * MIDI synth on the buzzer: an ALSA card with one rawmidi output port. The
+ * buzzer plays one note at a time; midi_mode picks it from the held notes.
+ * Tone changes reach GPIO22 about 2 ms after the event, so arpeggio steps
+ * shorter than 10 ms do not sound as separate notes.
+ */
+#define MIDI_MAX_NOTES	16
+#define MIDI_DRUMS	9	/* channel 10 */
+#define MIDI_MIN_HZ	100	/* notes below and above fold by octaves into the buzzer range */
+#define MIDI_MAX_HZ	6000
+
+static int midi_index = -2;	/* any free slot except 0, so the card is never the default */
+module_param(midi_index, int, 0444);
+MODULE_PARM_DESC(midi_index, "ALSA card index of the MIDI synth");
+static uint midi_channel;
+module_param(midi_channel, uint, 0644);
+MODULE_PARM_DESC(midi_channel, "Play only this MIDI channel, 1-16; 0 plays all channels but 10 (drums)");
+static char *midi_mode = "highest";
+module_param(midi_mode, charp, 0644);
+MODULE_PARM_DESC(midi_mode, "Note that sounds when notes overlap: highest, last or arpeggio");
+static uint midi_arpeggio_ms = 30;
+module_param(midi_arpeggio_ms, uint, 0644);
+MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
+
+struct aiy_midi {
+	spinlock_t lock;
+	u8 note[MIDI_MAX_NOTES];	/* held notes, oldest first */
+	u8 note_ch[MIDI_MAX_NOTES];
+	int count;
+	int bend[16];		/* -8192..8191 per channel */
+	int arp_step;
+	int tone;		/* Hz on the buzzer, 0 for silence */
+	u8 status;		/* running status */
+	u8 data[2];
+	int ndata;
+	bool sysex;
+	struct hrtimer arp_timer;
+};
+
+/* 2^(k/12) for k = 0..12, in parts per million */
+static const u32 semitone_ppm[13] = {
+	1000000, 1059463, 1122462, 1189207, 1259921, 1334840, 1414214,
+	1498307, 1587401, 1681793, 1781797, 1887749, 2000000,
+};
+
+/* Equal temperament, A4 (note 69) = 440 Hz; bend 8192 = +2 semitones. */
+static int aiy_midi_hz(int note, int bend)
+{
+	int cents = (note - 69) * 100 + bend * 200 / 8192;
+	int oct = cents >= 0 ? cents / 1200 : -((-cents + 1199) / 1200);
+	int rem = cents - oct * 1200;
+	int s = rem / 100, f = rem % 100;
+	u64 ppm = semitone_ppm[s] + (u64)(semitone_ppm[s + 1] - semitone_ppm[s]) * f / 100;
+	u64 mhz = div_u64(440000ULL * ppm, 1000000);	/* milli-Hz */
+	int hz;
+
+	mhz = oct >= 0 ? mhz << oct : mhz >> -oct;
+	hz = DIV_ROUND_CLOSEST_ULL(mhz, 1000);
+	while (hz && hz < MIDI_MIN_HZ)
+		hz *= 2;
+	while (hz > MIDI_MAX_HZ)
+		hz /= 2;
+	return hz;
+}
+
+static bool aiy_midi_arpeggio(void)
+{
+	return sysfs_streq(midi_mode, "arpeggio");
+}
+
+/* Caller holds m->lock. */
+static int aiy_midi_pick(struct aiy_midi *m)
+{
+	int best = m->count - 1;
+
+	if (sysfs_streq(midi_mode, "highest")) {
+		for (int i = 0; i < m->count; i++)
+			if (m->note[i] > m->note[best])
+				best = i;
+	} else if (aiy_midi_arpeggio()) {
+		best = m->arp_step % m->count;
+	}
+	return best;
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_update(struct aiy_midi *m)
+{
+	int hz = 0, i;
+
+	if (m->count) {
+		i = aiy_midi_pick(m);
+		hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
+	}
+	if (hz != m->tone && !aiy_send_tone(hz))
+		m->tone = hz;
+	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
+		hrtimer_start(&m->arp_timer,
+			      ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)),
+			      HRTIMER_MODE_REL);
+}
+
+static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
+{
+	struct aiy_midi *m = container_of(t, struct aiy_midi, arp_timer);
+	unsigned long flags;
+	bool more;
+
+	spin_lock_irqsave(&m->lock, flags);
+	m->arp_step++;
+	more = aiy_midi_arpeggio() && m->count > 1;
+	if (m->count) {
+		int i = aiy_midi_pick(m);
+		int hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
+
+		if (hz != m->tone && !aiy_send_tone(hz))
+			m->tone = hz;
+	}
+	spin_unlock_irqrestore(&m->lock, flags);
+	if (!more)
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)));
+	return HRTIMER_RESTART;
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_note_off(struct aiy_midi *m, int ch, int note)
+{
+	for (int i = 0; i < m->count; i++) {
+		if (m->note[i] != note || m->note_ch[i] != ch)
+			continue;
+		memmove(&m->note[i], &m->note[i + 1], m->count - i - 1);
+		memmove(&m->note_ch[i], &m->note_ch[i + 1], m->count - i - 1);
+		m->count--;
+		return;
+	}
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_reset(struct aiy_midi *m)
+{
+	m->count = 0;
+	memset(m->bend, 0, sizeof(m->bend));
+	m->status = 0;
+	m->ndata = 0;
+	m->sysex = false;
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_message(struct aiy_midi *m)
+{
+	int ch = m->status & 0x0f, a = m->data[0], b = m->data[1];
+
+	if (midi_channel ? ch != midi_channel - 1 : ch == MIDI_DRUMS)
+		return;
+	switch (m->status & 0xf0) {
+	case 0x90:
+		aiy_midi_note_off(m, ch, a);
+		if (!b)
+			break;
+		if (m->count == MIDI_MAX_NOTES)
+			aiy_midi_note_off(m, m->note_ch[0], m->note[0]);
+		m->note[m->count] = a;
+		m->note_ch[m->count] = ch;
+		m->count++;
+		break;
+	case 0x80:
+		aiy_midi_note_off(m, ch, a);
+		break;
+	case 0xb0:
+		if (a == 120 || a == 123)	/* all sound off, all notes off */
+			m->count = 0;
+		else if (a == 121)		/* reset all controllers */
+			m->bend[ch] = 0;
+		break;
+	case 0xe0:
+		m->bend[ch] = (a | b << 7) - 8192;
+		break;
+	}
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_byte(struct aiy_midi *m, u8 c)
+{
+	if (c >= 0xf8) {		/* real time */
+		if (c == 0xff)
+			aiy_midi_reset(m);
+		return;
+	}
+	if (c == 0xf0) {
+		m->sysex = true;
+		return;
+	}
+	if (c & 0x80) {
+		m->sysex = false;
+		m->status = c < 0xf0 ? c : 0;	/* system common ends running status */
+		m->ndata = 0;
+		return;
+	}
+	if (m->sysex || !m->status)
+		return;
+	m->data[m->ndata++] = c;
+	switch (m->status & 0xf0) {
+	case 0xc0:
+	case 0xd0:
+		m->ndata = 0;		/* one data byte, no effect on the buzzer */
+		return;
+	}
+	if (m->ndata < 2)
+		return;
+	m->ndata = 0;
+	aiy_midi_message(m);
+}
+
+static int aiy_midi_open(struct snd_rawmidi_substream *s)
+{
+	return 0;
+}
+
+static int aiy_midi_close(struct snd_rawmidi_substream *s)
+{
+	struct aiy_midi *m = s->rmidi->card->private_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->lock, flags);
+	aiy_midi_reset(m);
+	aiy_midi_update(m);
+	spin_unlock_irqrestore(&m->lock, flags);
+	return 0;
+}
+
+static void aiy_midi_trigger(struct snd_rawmidi_substream *s, int up)
+{
+	struct aiy_midi *m = s->rmidi->card->private_data;
+	unsigned long flags;
+	u8 buf[32];
+	int n;
+
+	if (!up)
+		return;
+	spin_lock_irqsave(&m->lock, flags);
+	while ((n = snd_rawmidi_transmit(s, buf, sizeof(buf))) > 0)
+		for (int i = 0; i < n; i++)
+			aiy_midi_byte(m, buf[i]);
+	aiy_midi_update(m);
+	spin_unlock_irqrestore(&m->lock, flags);
+}
+
+static const struct snd_rawmidi_ops aiy_midi_ops = {
+	.open = aiy_midi_open,
+	.close = aiy_midi_close,
+	.trigger = aiy_midi_trigger,
+};
+
+static void aiy_midi_free(struct snd_card *card)
+{
+	struct aiy_midi *m = card->private_data;
+
+	hrtimer_cancel(&m->arp_timer);
+	aiy_send_tone(0);
+}
+
+static int aiy_midi_probe(struct device *dev)
+{
+	struct snd_rawmidi *rmidi;
+	struct snd_card *card;
+	struct aiy_midi *m;
+	int ret;
+
+	ret = snd_devm_card_new(dev, midi_index, "AIYBuzzer", THIS_MODULE, sizeof(*m), &card);
+	if (ret)
+		return ret;
+	m = card->private_data;
+	spin_lock_init(&m->lock);
+	hrtimer_init(&m->arp_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	m->arp_timer.function = aiy_midi_arp_step;
+	card->private_free = aiy_midi_free;
+	strscpy(card->driver, "aiy-patterns", sizeof(card->driver));
+	strscpy(card->shortname, "AIY Buzzer", sizeof(card->shortname));
+	strscpy(card->longname, "AIY Vision Bonnet buzzer MIDI synth", sizeof(card->longname));
+
+	ret = snd_rawmidi_new(card, "AIY Buzzer", 0, 1, 0, &rmidi);
+	if (ret)
+		return ret;
+	strscpy(rmidi->name, "AIY Buzzer", sizeof(rmidi->name));
+	rmidi->info_flags = SNDRV_RAWMIDI_INFO_OUTPUT;
+	snd_rawmidi_set_ops(rmidi, SNDRV_RAWMIDI_STREAM_OUTPUT, &aiy_midi_ops);
+	return snd_card_register(card);
 }
 
 static int aiy_probe(struct platform_device *pdev)
@@ -909,6 +1283,8 @@ static int aiy_probe(struct platform_device *pdev)
 	mutex_init(&p->lock);
 	INIT_DELAYED_WORK(&p->pattern_work, aiy_pattern_frame);
 	INIT_DELAYED_WORK(&p->sound_work, aiy_sound_tick);
+	INIT_DELAYED_WORK(&p->stage_work, aiy_stage_next);
+	p->stage_shown = -1;
 	p->color = boot_color & 0xffffff;
 	p->brightness = 255;
 	p->period_ms = PERIOD_DEFAULT_MS;
@@ -937,6 +1313,9 @@ static int aiy_probe(struct platform_device *pdev)
 		p->pattern_start = ktime_get();
 		aiy_apply(p);
 	}
+	ret = aiy_midi_probe(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "MIDI card\n");
 	dev_info(dev, "button LED %s %s %s, buzzer %s\n", names[0], names[1], names[2],
 		 aiy_have_beeper() ? "found" : "not found yet");
 	return 0;
