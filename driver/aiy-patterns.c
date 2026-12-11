@@ -131,6 +131,10 @@ struct aiy_patterns {
 	bool stage_idle_armed;
 	bool chirped;		/* the boot chirp played */
 	bool stopped;
+	struct device *dev;
+	struct work_struct midi_work;
+	struct platform_device *midi_child;
+	struct snd_card *midi_card;
 };
 
 /* The buzzer input handle; beeper_lock guards the pointer. */
@@ -991,6 +995,9 @@ static void aiy_stop(void *data)
 #define MIDI_MIN_HZ	100	/* notes below and above fold by octaves into the buzzer range */
 #define MIDI_MAX_HZ	6000
 
+static bool midi;
+module_param(midi, bool, 0444);
+MODULE_PARM_DESC(midi, "Register the MIDI synth card AIY Buzzer");
 static int midi_index = -2;	/* any free slot except 0, so the card is never the default */
 module_param(midi_index, int, 0444);
 MODULE_PARM_DESC(midi_index, "ALSA card index of the MIDI synth");
@@ -1242,41 +1249,43 @@ static void aiy_midi_free(struct snd_card *card)
 	aiy_send_tone(0);
 }
 
-static void aiy_midi_unregister(void *child)
+/* Caller makes sure that aiy_midi_create does not run. */
+static void aiy_midi_destroy(struct aiy_patterns *p)
 {
-	platform_device_unregister(child);
+	if (p->midi_card)
+		snd_card_free(p->midi_card);
+	if (p->midi_child)
+		platform_device_unregister(p->midi_child);
+	p->midi_card = NULL;
+	p->midi_child = NULL;
 }
 
-static void aiy_midi_card_free(void *card)
+/*
+ * Runs from a work item after probe returns, so that the ALSA registration
+ * never runs under the device lock of this device. The card hangs on a child
+ * device: on this device its directory "sound" would clash with the
+ * attribute "sound".
+ */
+static void aiy_midi_create(struct work_struct *work)
 {
-	snd_card_free(card);
-}
-
-static int aiy_midi_probe(struct device *dev)
-{
+	struct aiy_patterns *p = container_of(work, struct aiy_patterns, midi_work);
 	struct snd_rawmidi *rmidi;
 	struct snd_card *card;
-	struct platform_device *child;
 	struct aiy_midi *m;
 	int ret;
 
-	/*
-	 * The card hangs on a child device: on this device its directory
-	 * "sound" would clash with the attribute "sound".
-	 */
-	child = platform_device_register_data(dev, "aiy-buzzer-midi", PLATFORM_DEVID_NONE,
-					      NULL, 0);
-	if (IS_ERR(child))
-		return PTR_ERR(child);
-	ret = devm_add_action_or_reset(dev, aiy_midi_unregister, child);
+	p->midi_child = platform_device_register_data(p->dev, "aiy-buzzer-midi",
+						      PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(p->midi_child)) {
+		ret = PTR_ERR(p->midi_child);
+		p->midi_child = NULL;
+		goto fail;
+	}
+	ret = snd_card_new(&p->midi_child->dev, midi_index, "AIYBuzzer", THIS_MODULE,
+			   sizeof(*m), &card);
 	if (ret)
-		return ret;
-	ret = snd_card_new(&child->dev, midi_index, "AIYBuzzer", THIS_MODULE, sizeof(*m), &card);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, aiy_midi_card_free, card);
-	if (ret)
-		return ret;
+		goto fail;
+	p->midi_card = card;
 	m = card->private_data;
 	spin_lock_init(&m->lock);
 	hrtimer_init(&m->arp_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -1288,11 +1297,27 @@ static int aiy_midi_probe(struct device *dev)
 
 	ret = snd_rawmidi_new(card, "AIY Buzzer", 0, 1, 0, &rmidi);
 	if (ret)
-		return ret;
+		goto fail;
 	strscpy(rmidi->name, "AIY Buzzer", sizeof(rmidi->name));
 	rmidi->info_flags = SNDRV_RAWMIDI_INFO_OUTPUT;
 	snd_rawmidi_set_ops(rmidi, SNDRV_RAWMIDI_STREAM_OUTPUT, &aiy_midi_ops);
-	return snd_card_register(card);
+	ret = snd_card_register(card);
+	if (ret)
+		goto fail;
+	dev_info(p->dev, "MIDI port AIY Buzzer on card %d\n", card->number);
+	return;
+fail:
+	/* The LED and the sounds work without the MIDI port. */
+	dev_warn(p->dev, "no MIDI port: %d\n", ret);
+	aiy_midi_destroy(p);
+}
+
+static void aiy_midi_remove(void *data)
+{
+	struct aiy_patterns *p = data;
+
+	cancel_work_sync(&p->midi_work);
+	aiy_midi_destroy(p);
 }
 
 static int aiy_probe(struct platform_device *pdev)
@@ -1309,6 +1334,8 @@ static int aiy_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&p->pattern_work, aiy_pattern_frame);
 	INIT_DELAYED_WORK(&p->sound_work, aiy_sound_tick);
 	INIT_DELAYED_WORK(&p->stage_work, aiy_stage_next);
+	INIT_WORK(&p->midi_work, aiy_midi_create);
+	p->dev = dev;
 	p->stage_shown = -1;
 	p->color = boot_color & 0xffffff;
 	p->brightness = 255;
@@ -1338,10 +1365,12 @@ static int aiy_probe(struct platform_device *pdev)
 		p->pattern_start = ktime_get();
 		aiy_apply(p);
 	}
-	/* The LED and the sounds work without the MIDI port. */
-	ret = aiy_midi_probe(dev);
-	if (ret)
-		dev_warn(dev, "no MIDI port: %d\n", ret);
+	if (midi) {
+		ret = devm_add_action_or_reset(dev, aiy_midi_remove, p);
+		if (ret)
+			return ret;
+		schedule_work(&p->midi_work);
+	}
 	dev_info(dev, "button LED %s %s %s, buzzer %s\n", names[0], names[1], names[2],
 		 aiy_have_beeper() ? "found" : "not found yet");
 	return 0;
@@ -1448,5 +1477,5 @@ static void __exit aiy_exit(void)
 module_exit(aiy_exit);
 
 MODULE_DESCRIPTION("Light and tone patterns for the Google AIY Vision Bonnet button LED and buzzer");
-MODULE_SOFTDEP("pre: leds-ktd202x post: snd-seq-midi");
+MODULE_SOFTDEP("pre: leds-ktd202x");
 MODULE_LICENSE("Dual MIT/GPL");

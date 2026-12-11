@@ -56,7 +56,7 @@ Write an `EV_SND` event with the code `SND_TONE` and the frequency in Hz as the 
 
 ## MIDI synth
 
-The `aiy-patterns` driver registers an ALSA card `AIY Buzzer` with one MIDI output port. The port plays notes on the buzzer. No daemon is necessary.
+With the module option `midi=1`, the `aiy-patterns` driver registers an ALSA card `AIY Buzzer` with one MIDI output port. The port plays notes on the buzzer. No daemon is necessary. The option is off by default. The driver registers the card after the probe, so a fault in the card does not stop the LED driver or the boot.
 
 ```bash
 aplaymidi -l                     # find the port, for example 24:0
@@ -66,7 +66,7 @@ amidi -p hw:1,0,0 -S '90 45 64'  # note on A4
 amidi -p hw:1,0,0 -S '80 45 00'  # note off
 ```
 
-`aplaymidi` uses the sequencer client of the module `snd-seq-midi`. The driver loads it (`softdep`).
+`aplaymidi` uses the sequencer client of the module `snd-seq-midi`. Load it with `modprobe snd-seq-midi` when `aplaymidi -l` does not show the port.
 
 The buzzer plays one note at a time. The driver does these steps:
 
@@ -85,6 +85,7 @@ These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
 
 | Option | Values | Default | Effect |
 | :--- | :--- | :--- | :--- |
+| `midi` | 0, 1 | 0 | Register the MIDI card. Set it at load time only |
 | `midi_mode` | `highest`, `last`, `arpeggio` | `highest` | The note that sounds when notes overlap: the highest note, the last note, or each held note in turn |
 | `midi_arpeggio_ms` | 10 to 200 | 30 | The time of each note in `arpeggio` mode |
 | `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
