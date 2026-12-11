@@ -1,28 +1,29 @@
 # Boot and shutdown
 
-With `boot_animation=1` (set in `/etc/modprobe.d/aiy-bonnet.conf`), the driver pulses the button LED in `boot_color` from probe.
+During boot the button LED is a progress light. The driver renders each stage. Userspace only writes the name of the stage to the file `/sys/devices/platform/aiy-patterns/stage`.
 
-| Unit | When | Pattern |
+| Stage | Written by | LED |
 | :--- | :--- | :--- |
-| `aiy-leds-boot.service` | Before `sysinit.target` | `breathe` in blue, 3 s |
-| `aiy-leds-stage@local-fs.service` | After `local-fs.target` | `progress` 20 % |
-| `aiy-leds-stage@sysinit.service` | After `sysinit.target` | `progress` 40 % |
-| `aiy-leds-stage@basic.service` | After `basic.target` | `progress` 55 % |
-| `aiy-leds-stage@network-online.service` | After `network-online.target` | `progress` 75 %, cyan |
-| `aiy-leds-stage@multi-user.service` | After `multi-user.target` | `progress` 90 %, cyan |
-| `aiy-leds-ready.service` | After `multi-user.target` | sound `chirp` |
-| `aiy-leds-shutdown.service` | Before shutdown, reboot, halt and power-off | `wipe` in amber, 2 s |
+| (probe) | The driver | `pulse` in dark blue (`boot_color`) |
+| `local-fs` | `aiy-stage@local-fs.service` | `progress` 20 %, blue |
+| `sysinit` | `aiy-stage@sysinit.service` | `progress` 40 %, blue |
+| `basic` | `aiy-stage@basic.service` | `progress` 55 %, blue |
+| `network-online` | `aiy-stage@network-online.service` | `progress` 75 %, cyan |
+| `multi-user` | `aiy-stage@multi-user.service` | `progress` 90 %, cyan |
+| `ready` | A program, for example OVOS | `progress` 100 %, green |
+| `shutdown` | Each stage unit when it stops | `wipe` in amber, 2 s |
 
-A stage unit changes the LED only when the pattern is `pulse`, `breathe` or `progress`. When another program set a pattern earlier, the stage unit leaves the LED alone.
+A boot stage changes the LED only while the LED shows `pulse`, `breathe` or `progress`. Thus a stage that finishes late does not hide a pattern that a program set. The stage `shutdown` always changes the LED.
 
-At reboot and power-off, the driver turns the LED and the buzzer off (platform `shutdown` callback).
+At the last step of reboot and power-off, the driver turns the LED and the buzzer off (platform `shutdown` callback).
 
-## Helper
+The module option `boot_animation=0` stops the pulse at probe. The option `boot_color=0xRRGGBB` sets its colour.
 
-```text
-aiy-leds-pattern PATTERN [RRGGBB [PERIOD_MS [VALUE [RRGGBB2]]]]
-aiy-leds-pattern stage TARGET
-aiy-leds-pattern sound SOUND [PERIOD_MS]
+The stages play no sound.
+
+## Check
+
+```bash
+systemctl list-units --all --plain --no-legend 'aiy-stage@*'
+cat /sys/devices/platform/aiy-patterns/pattern
 ```
-
-The helper waits up to 10 s for the driver, then writes the files.

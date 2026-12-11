@@ -46,10 +46,10 @@ extern struct list_head leds_list;
 #define TWINKLE_FALL		24
 #define TWINKLE_ODDS		40	/* an idle LED starts a twinkle with chance 1/40 per frame */
 
-static bool boot_animation;
+static bool boot_animation = true;
 module_param(boot_animation, bool, 0444);
 MODULE_PARM_DESC(boot_animation, "Pulse the button LED from probe until userspace sets a pattern");
-static uint boot_color = 0x0040ff;
+static uint boot_color = 0x001040;
 module_param(boot_color, uint, 0444);
 MODULE_PARM_DESC(boot_color, "Default pattern colour, 0xRRGGBB");
 static char *led_red = "ktd202x:led1";
@@ -772,7 +772,55 @@ static ssize_t sound_period_ms_store(struct device *dev, struct device_attribute
 	return count;
 }
 
+/*
+ * Boot and shutdown stages, written by the units aiy-stage@.service. A boot
+ * stage changes the LED only while it shows a boot pattern, so a late stage
+ * does not hide a state that userspace set.
+ */
+static const struct {
+	const char *name;
+	enum aiy_pattern pattern;
+	u32 color, color2, value, period_ms;
+	bool always;
+} stages[] = {
+	{ "local-fs", PAT_PROGRESS, 0x0040ff, 0x000008, 20, 1500 },
+	{ "sysinit", PAT_PROGRESS, 0x0040ff, 0x000008, 40, 1500 },
+	{ "basic", PAT_PROGRESS, 0x0040ff, 0x000008, 55, 1500 },
+	{ "network-online", PAT_PROGRESS, 0x00c0c0, 0x000008, 75, 1500 },
+	{ "multi-user", PAT_PROGRESS, 0x00c0c0, 0x000008, 90, 1500 },
+	{ "ready", PAT_PROGRESS, 0x00c000, 0x000008, 100, 1500 },
+	{ "shutdown", PAT_WIPE, 0xffa000, 0x000000, 0, 2000, true },
+};
+
+static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(stages); i++)
+		if (sysfs_streq(buf, stages[i].name))
+			break;
+	if (i == ARRAY_SIZE(stages))
+		return -EINVAL;
+
+	guard(mutex)(&p->lock);
+	if (!stages[i].always && p->pattern != PAT_PULSE &&
+	    p->pattern != PAT_BREATHE && p->pattern != PAT_PROGRESS)
+		return count;
+	if (p->pattern != stages[i].pattern) {
+		p->pattern = stages[i].pattern;
+		p->pattern_start = ktime_get();
+	}
+	p->color = stages[i].color;
+	p->color2 = stages[i].color2;
+	p->value = stages[i].value;
+	p->period_ms = stages[i].period_ms;
+	return aiy_apply(p) ?: count;
+}
+
 static DEVICE_ATTR_RW(pattern);
+static DEVICE_ATTR_WO(stage);
 static DEVICE_ATTR_RO(patterns);
 static DEVICE_ATTR_RW(pattern_color);
 static DEVICE_ATTR_RW(pattern_color2);
@@ -785,6 +833,7 @@ static DEVICE_ATTR_RW(sound_period_ms);
 
 static struct attribute *aiy_attrs[] = {
 	&dev_attr_pattern.attr,
+	&dev_attr_stage.attr,
 	&dev_attr_patterns.attr,
 	&dev_attr_pattern_color.attr,
 	&dev_attr_pattern_color2.attr,

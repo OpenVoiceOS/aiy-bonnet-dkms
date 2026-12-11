@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Installs the AIY Vision Bonnet drivers with DKMS, the overlays, the udev rule,
-# the modprobe options and the systemd units. Run as root from the repository root.
+# Installs the AIY Vision Bonnet drivers with DKMS, the overlays, the udev rule
+# and the stage unit template. Run as root from the repository root.
 # Needs the packages dkms, device-tree-compiler and the headers of the running kernel.
 # FW_DIR=<dir> copies the Google firmware files from <dir> into /lib/firmware.
 set -eu
@@ -29,6 +29,7 @@ rm -rf "/lib/modules/$(uname -r)/extra/aiy"
 dkms install "$NAME/$VER"
 
 make -C driver dtbos
+for o in $OVERLAYS; do [ -s "overlays/$o.dtbo" ] || { echo "overlays/$o.dtbo not built" >&2; exit 1; }; done
 for o in $OVERLAYS; do
 	install -m 644 "overlays/$o.dtbo" "/boot/firmware/overlays/$o.dtbo"
 	grep -qx "dtoverlay=$o" "$CONFIG" || echo "dtoverlay=$o" >> "$CONFIG"
@@ -36,14 +37,20 @@ done
 
 install -m 644 driver/90-aiy.rules /etc/udev/rules.d/90-aiy.rules
 udevadm control --reload
-install -m 644 systemd/aiy-bonnet.conf /etc/modprobe.d/aiy-bonnet.conf
-install -m 755 systemd/aiy-leds-pattern /usr/local/sbin/aiy-leds-pattern
-install -m 644 systemd/aiy-leds-boot.service systemd/aiy-leds-shutdown.service \
-	systemd/aiy-leds-ready.service systemd/aiy-leds-stage@.service /etc/systemd/system/
+
+# Units, helper and modprobe file of earlier versions; the driver does their work.
+for u in aiy-leds-boot aiy-leds-ready aiy-leds-shutdown; do
+	systemctl disable "$u.service" 2>/dev/null || true
+	rm -f "/etc/systemd/system/$u.service"
+done
+rm -f /etc/systemd/system/*.target.wants/aiy-leds-stage@*.service \
+	/etc/systemd/system/aiy-leds-stage@.service \
+	/usr/local/sbin/aiy-leds-pattern /etc/modprobe.d/aiy-bonnet.conf
+
+install -m 644 systemd/aiy-stage@.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable aiy-leds-boot.service aiy-leds-shutdown.service aiy-leds-ready.service
-for target in local-fs sysinit basic network-online multi-user; do
-	systemctl add-wants "$target.target" "aiy-leds-stage@$target.service"
+for stage in local-fs sysinit basic network-online multi-user; do
+	systemctl add-wants "$stage.target" "aiy-stage@$stage.service"
 done
 
 missing=

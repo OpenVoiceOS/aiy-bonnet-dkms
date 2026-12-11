@@ -8,13 +8,8 @@ NAME=aiy-bonnet
 VER=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' driver/dkms.conf)
 CONFIG=/boot/firmware/config.txt
 
-systemctl disable aiy-leds-boot.service aiy-leds-shutdown.service aiy-leds-ready.service || true
-for target in local-fs sysinit basic network-online multi-user; do
-	rm -f "/etc/systemd/system/$target.target.wants/aiy-leds-stage@$target.service"
-done
-rm -f /etc/systemd/system/aiy-leds-boot.service /etc/systemd/system/aiy-leds-shutdown.service \
-	/etc/systemd/system/aiy-leds-ready.service /etc/systemd/system/aiy-leds-stage@.service \
-	/usr/local/sbin/aiy-leds-pattern /etc/modprobe.d/aiy-bonnet.conf /etc/udev/rules.d/90-aiy.rules
+rm -f /etc/systemd/system/*.target.wants/aiy-stage@*.service /etc/systemd/system/aiy-stage@.service \
+	/etc/udev/rules.d/90-aiy.rules
 systemctl daemon-reload
 udevadm control --reload
 

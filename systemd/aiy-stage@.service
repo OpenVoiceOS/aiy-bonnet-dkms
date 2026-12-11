@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Boot progress on the AIY button LED: the driver renders each stage itself.
+# Stopping the units at shutdown shows the shutdown stage.
+[Unit]
+Description=AIY button LED stage %i
+DefaultDependencies=no
+After=%i.target
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/sys/devices/platform/aiy-patterns/stage
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo %i > /sys/devices/platform/aiy-patterns/stage'
+ExecStop=-/bin/sh -c 'echo shutdown > /sys/devices/platform/aiy-patterns/stage'

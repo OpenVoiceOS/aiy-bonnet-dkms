@@ -1,9 +1,0 @@
-[Unit]
-Description=AIY button LED boot progress after %i.target
-DefaultDependencies=no
-After=%i.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/aiy-leds-pattern stage %i

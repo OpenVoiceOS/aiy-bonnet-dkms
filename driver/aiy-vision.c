@@ -1437,4 +1437,5 @@ MODULE_AUTHOR("Leonid Lobachev <leonidl@google.com>");
 MODULE_AUTHOR("Dmitry Kovalev <dkovalev@google.com>");
 MODULE_ALIAS("spi:visionbonnet");
 MODULE_DESCRIPTION("Driver for Google AIY Vision Bonnet");
+MODULE_SOFTDEP("pre: gpio-aiy-io");
 MODULE_LICENSE("GPL v2");

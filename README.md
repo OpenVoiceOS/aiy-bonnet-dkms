@@ -1,6 +1,6 @@
 # aiy-bonnet-dkms
 
-Linux 6.12 drivers for the Google AIY Vision Bonnet on a Raspberry Pi, packaged for DKMS, plus a kernel pattern engine for the button LED and the buzzer.
+Linux 6.12 drivers for the Google AIY Vision Bonnet on a Raspberry Pi, packaged for DKMS, plus a kernel pattern engine for the button LED and the buzzer. The drivers do all hardware setup; userspace gets one unit template for the boot stages and one udev rule for file access.
 
 ```bash
 sudo ./install.sh
@@ -37,6 +37,6 @@ Licences:
 
 - The Google drivers and the bonnet overlays: GPL-2.0, as Google released them.
 - `aiy-patterns` and the `aiy-buzzer` and `aiy-patterns` overlays: MIT or GPL-2.0 (`Dual MIT/GPL`), at your choice.
-- The helper, the systemd units, the udev rule and the install scripts: MIT.
+- The systemd unit, the udev rule and the install scripts: MIT.
 
 The licence texts are in [LICENSES](LICENSES). The firmware files are Google binaries and are not part of this repository ([Install](docs/install.md#firmware)).

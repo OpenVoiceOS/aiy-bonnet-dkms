@@ -22,7 +22,7 @@ The installer does these steps. You can run it again; each step replaces the ear
 1. Removes an earlier DKMS registration of `aiy-bonnet`, copies `driver/` to `/usr/src/aiy-bonnet-<version>`, and runs `dkms install`. DKMS builds the modules again for each kernel that apt installs.
 2. Removes modules that were built by hand in `/lib/modules/$(uname -r)/extra/aiy`.
 3. Compiles the overlays to `/boot/firmware/overlays/` and adds one `dtoverlay=` line for each to `/boot/firmware/config.txt`, if the line is not there.
-4. Installs the udev rule `90-aiy.rules`, the modprobe file `aiy-bonnet.conf`, the helper `/usr/local/sbin/aiy-leds-pattern` and the systemd units.
+4. Installs the udev rule `90-aiy.rules` and the unit template `aiy-stage@.service`, and adds one instance to each boot target ([Boot and shutdown](boot.md)). It removes the units, the helper and the modprobe file of earlier versions.
 5. Looks for the firmware files and prints a warning for each missing file.
 
 ## Overlays
@@ -32,12 +32,12 @@ The installer does these steps. You can run it again; each step replaces the ear
 | `aiy-visionbonnet` | The vision processor on SPI0, the bonnet MCU and the KTD2026 on I2C |
 | `aiy-io-vision` | The bonnet MCU |
 | `aiy-leds-vision` | The KTD2026 |
-| `aiy-patterns` | The `aiy-patterns` device |
+| `aiy-patterns` | The `aiy-patterns` device, and the button on GPIO23 as `gpio-keys` |
 | `aiy-buzzer` | `pwm-gpio` on GPIO22 and `pwm-beeper` |
 
 ## Load order
 
-`aiy-bonnet.conf` loads `gpio_aiy_io` before `aiy_vision` (`softdep`). The vision driver needs a GPIO of the bonnet MCU. Without the softdep, its first probe can fail with error -517 (probe deferral) and write a message to the kernel log.
+`aiy_vision` declares `softdep pre: gpio-aiy-io`. The vision driver needs a GPIO of the bonnet MCU. Without the softdep, its first probe can fail with error -517 (probe deferral) and write a message to the kernel log.
 
 `aiy_patterns` declares `softdep pre: leds-ktd202x`. If the LEDs are not registered at probe, the probe defers and runs again later.
 
@@ -61,7 +61,8 @@ sudo FW_DIR=/path/to/firmware ./install.sh
 
 ```bash
 dkms status aiy-bonnet
-lsmod | grep -E 'aiy|ktd|pwm_gpio|pwm_beeper'
+lsmod | grep -E 'aiy|ktd|pwm_gpio|pwm_beeper|gpio_keys'
+evtest   # select "aiy-button", press the button: KEY_VOICECOMMAND
 ls /sys/bus/platform/drivers/aiy-patterns/
 dmesg | grep -E 'aiy|ktd'
 ```
