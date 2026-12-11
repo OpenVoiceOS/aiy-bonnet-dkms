@@ -1242,6 +1242,11 @@ static void aiy_midi_free(struct snd_card *card)
 	aiy_send_tone(0);
 }
 
+static void aiy_midi_unregister(void *child)
+{
+	platform_device_unregister(child);
+}
+
 static void aiy_midi_card_free(void *card)
 {
 	snd_card_free(card);
@@ -1251,14 +1256,22 @@ static int aiy_midi_probe(struct device *dev)
 {
 	struct snd_rawmidi *rmidi;
 	struct snd_card *card;
+	struct platform_device *child;
 	struct aiy_midi *m;
 	int ret;
 
 	/*
-	 * No parent device: the card directory "sound" would clash with the
-	 * attribute "sound" of this device.
+	 * The card hangs on a child device: on this device its directory
+	 * "sound" would clash with the attribute "sound".
 	 */
-	ret = snd_card_new(NULL, midi_index, "AIYBuzzer", THIS_MODULE, sizeof(*m), &card);
+	child = platform_device_register_data(dev, "aiy-buzzer-midi", PLATFORM_DEVID_NONE,
+					      NULL, 0);
+	if (IS_ERR(child))
+		return PTR_ERR(child);
+	ret = devm_add_action_or_reset(dev, aiy_midi_unregister, child);
+	if (ret)
+		return ret;
+	ret = snd_card_new(&child->dev, midi_index, "AIYBuzzer", THIS_MODULE, sizeof(*m), &card);
 	if (ret)
 		return ret;
 	ret = devm_add_action_or_reset(dev, aiy_midi_card_free, card);
@@ -1325,9 +1338,10 @@ static int aiy_probe(struct platform_device *pdev)
 		p->pattern_start = ktime_get();
 		aiy_apply(p);
 	}
+	/* The LED and the sounds work without the MIDI port. */
 	ret = aiy_midi_probe(dev);
 	if (ret)
-		return dev_err_probe(dev, ret, "MIDI card\n");
+		dev_warn(dev, "no MIDI port: %d\n", ret);
 	dev_info(dev, "button LED %s %s %s, buzzer %s\n", names[0], names[1], names[2],
 		 aiy_have_beeper() ? "found" : "not found yet");
 	return 0;
