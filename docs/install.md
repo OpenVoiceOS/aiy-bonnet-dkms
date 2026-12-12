@@ -33,7 +33,7 @@ The installer does these steps. You can run it again; each step replaces the ear
 | `aiy-io-vision` | The bonnet MCU |
 | `aiy-leds-vision` | The KTD2026 |
 | `aiy-patterns` | The `aiy-patterns` device, and the button on GPIO23 as `gpio-keys` |
-| `aiy-buzzer` | `pwm-gpio` on GPIO22 and `pwm-beeper` |
+| `aiy-buzzer` | `pwm-gpio` on GPIO22 and the buzzer node |
 
 ## Load order
 
@@ -61,7 +61,7 @@ sudo FW_DIR=/path/to/firmware ./install.sh
 
 ```bash
 dkms status aiy-bonnet
-lsmod | grep -E 'aiy|ktd|pwm_gpio|pwm_beeper|gpio_keys'
+lsmod | grep -E 'aiy|ktd|pwm_gpio|gpio_keys'
 evtest   # select "aiy-button", press the button: KEY_VOICECOMMAND
 ls /sys/bus/platform/drivers/aiy-patterns/
 dmesg | grep -E 'aiy|ktd'

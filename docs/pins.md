@@ -3,7 +3,7 @@
 | Function | Connection | Linux interface |
 | :--- | :--- | :--- |
 | Button | Pi GPIO23, input, pull-up, active low | Input device `aiy-button` (`gpio-keys`), key `KEY_VOICECOMMAND` |
-| Buzzer | Pi GPIO22, output, passive buzzer | `pwm-gpio` and `pwm-beeper` (`aiy-buzzer` overlay) |
+| Buzzer | Pi GPIO22, output, passive buzzer | `pwm-gpio` and the `aiy-buzzer` node (`aiy-buzzer` overlay) |
 | Button LED, red | KTD2026 channel 1, I2C address 0x30 | `/sys/class/leds/ktd202x:led1` |
 | Button LED, green | KTD2026 channel 2 | `/sys/class/leds/ktd202x:led2` |
 | Button LED, blue | KTD2026 channel 3 | `/sys/class/leds/ktd202x:led3` |

@@ -5,9 +5,9 @@
  *
  * The button LED is three LED class devices of the KTD2026 (ktd202x:led1 red,
  * led2 green, led3 blue). The driver finds them by name in the LED core list.
- * The buzzer is the first input device that reports EV_SND/SND_TONE, normally
- * pwm-beeper on pwm-gpio (GPIO22, see aiy-buzzer-overlay.dts). The driver
- * sends tones to it through an input handle, so /dev/input stays usable.
+ * The buzzer is the PWM of the node "openvoiceos,aiy-buzzer" (pwm-gpio on
+ * GPIO22, see aiy-buzzer-overlay.dts). The driver sets the period and the duty
+ * of the PWM itself, so the module option "volume" can change the loudness.
  *
  * The driver also registers an ALSA card with one MIDI output port that plays
  * notes on the buzzer (see the MIDI section below).
@@ -17,14 +17,15 @@
  */
 #include <linux/ctype.h>
 #include <linux/hrtimer.h>
-#include <linux/input.h>
 #include <linux/ktime.h>
 #include <linux/leds.h>
 #include <linux/math64.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pwm.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
@@ -138,21 +139,32 @@ struct aiy_patterns {
 	struct snd_card *midi_card;
 };
 
-/* The buzzer input handle; beeper_lock guards the pointer. */
-static struct input_handle *beeper;
-static DEFINE_SPINLOCK(beeper_lock);
+/* The buzzer PWM; buzzer_lock guards the pointer and the PWM state. */
+static struct pwm_device *buzzer;
+static DEFINE_SPINLOCK(buzzer_lock);
 
+static unsigned int volume = 50;
+module_param(volume, uint, 0644);
+MODULE_PARM_DESC(volume, "Buzzer volume, 0-100; 50 is a duty cycle of 25 %, 100 of 50 %");
+
+/* The pwm-gpio chip is atomic, so the hrtimers of the MIDI synth can call this. */
 static int aiy_send_tone(int hz)
 {
+	struct pwm_state state;
 	unsigned long flags;
 	int ret = -ENODEV;
 
-	spin_lock_irqsave(&beeper_lock, flags);
-	if (beeper) {
-		input_inject_event(beeper, EV_SND, SND_TONE, hz);
-		ret = 0;
+	spin_lock_irqsave(&buzzer_lock, flags);
+	if (buzzer) {
+		pwm_init_state(buzzer, &state);
+		state.enabled = hz > 0;
+		if (hz > 0) {
+			state.period = NSEC_PER_SEC / hz;
+			state.duty_cycle = div_u64((u64)state.period * min(volume, 100U), 200);
+		}
+		ret = pwm_apply_atomic(buzzer, &state);
 	}
-	spin_unlock_irqrestore(&beeper_lock, flags);
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 	return ret;
 }
 
@@ -161,10 +173,47 @@ static bool aiy_have_beeper(void)
 	unsigned long flags;
 	bool ret;
 
-	spin_lock_irqsave(&beeper_lock, flags);
-	ret = beeper;
-	spin_unlock_irqrestore(&beeper_lock, flags);
+	spin_lock_irqsave(&buzzer_lock, flags);
+	ret = buzzer;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 	return ret;
+}
+
+static void aiy_buzzer_forget(void *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&buzzer_lock, flags);
+	buzzer = NULL;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+}
+
+/* Takes the PWM of the buzzer node. No node means no buzzer. */
+static int aiy_buzzer_get(struct device *dev)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "openvoiceos,aiy-buzzer");
+	struct pwm_device *pwm;
+	unsigned long flags;
+	int ret;
+
+	if (!np)
+		return 0;
+	pwm = devm_fwnode_pwm_get(dev, of_fwnode_handle(np), NULL);
+	of_node_put(np);
+	if (IS_ERR(pwm))
+		return dev_err_probe(dev, PTR_ERR(pwm), "buzzer PWM\n");
+	if (pwm_might_sleep(pwm)) {
+		dev_warn(dev, "buzzer PWM chip sleeps, no buzzer\n");
+		return 0;
+	}
+	/* Runs after aiy_stop at removal, and before the PWM is released. */
+	ret = devm_add_action_or_reset(dev, aiy_buzzer_forget, NULL);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&buzzer_lock, flags);
+	buzzer = pwm;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+	return 0;
 }
 
 static u32 aiy_scale(u32 rgb, u32 level)
@@ -1539,6 +1588,9 @@ static int aiy_probe(struct platform_device *pdev)
 		p->last[c] = -1;
 	platform_set_drvdata(pdev, p);
 
+	ret = aiy_buzzer_get(dev);
+	if (ret)
+		return ret;
 	ret = devm_add_action(dev, aiy_put_leds, p);
 	if (ret)
 		return ret;
@@ -1566,7 +1618,7 @@ static int aiy_probe(struct platform_device *pdev)
 		schedule_work(&p->midi_work);
 	}
 	dev_info(dev, "button LED %s %s %s, buzzer %s\n", names[0], names[1], names[2],
-		 aiy_have_beeper() ? "found" : "not found yet");
+		 aiy_have_beeper() ? "found" : "absent");
 	return 0;
 }
 
@@ -1592,83 +1644,7 @@ static struct platform_driver aiy_driver = {
 	},
 };
 
-static int aiy_beeper_connect(struct input_handler *handler, struct input_dev *dev,
-			      const struct input_device_id *id)
-{
-	struct input_handle *handle;
-	unsigned long flags;
-	int ret;
-
-	spin_lock_irqsave(&beeper_lock, flags);
-	ret = beeper ? -EBUSY : 0;
-	spin_unlock_irqrestore(&beeper_lock, flags);
-	if (ret)
-		return ret;
-
-	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
-	if (!handle)
-		return -ENOMEM;
-	handle->dev = dev;
-	handle->handler = handler;
-	handle->name = "aiy-patterns";
-	ret = input_register_handle(handle);
-	if (ret) {
-		kfree(handle);
-		return ret;
-	}
-	spin_lock_irqsave(&beeper_lock, flags);
-	beeper = handle;
-	spin_unlock_irqrestore(&beeper_lock, flags);
-	return 0;
-}
-
-static void aiy_beeper_disconnect(struct input_handle *handle)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&beeper_lock, flags);
-	if (beeper == handle)
-		beeper = NULL;
-	spin_unlock_irqrestore(&beeper_lock, flags);
-	input_unregister_handle(handle);
-	kfree(handle);
-}
-
-static const struct input_device_id aiy_beeper_ids[] = {
-	{
-		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_SNDBIT,
-		.evbit = { BIT_MASK(EV_SND) },
-		.sndbit = { BIT_MASK(SND_TONE) },
-	},
-	{ }
-};
-
-static struct input_handler aiy_beeper_handler = {
-	.connect = aiy_beeper_connect,
-	.disconnect = aiy_beeper_disconnect,
-	.name = "aiy-patterns",
-	.id_table = aiy_beeper_ids,
-};
-
-static int __init aiy_init(void)
-{
-	int ret = input_register_handler(&aiy_beeper_handler);
-
-	if (ret)
-		return ret;
-	ret = platform_driver_register(&aiy_driver);
-	if (ret)
-		input_unregister_handler(&aiy_beeper_handler);
-	return ret;
-}
-module_init(aiy_init);
-
-static void __exit aiy_exit(void)
-{
-	platform_driver_unregister(&aiy_driver);
-	input_unregister_handler(&aiy_beeper_handler);
-}
-module_exit(aiy_exit);
+module_platform_driver(aiy_driver);
 
 MODULE_DESCRIPTION("Light and tone patterns for the Google AIY Vision Bonnet button LED and buzzer");
 MODULE_SOFTDEP("pre: leds-ktd202x");

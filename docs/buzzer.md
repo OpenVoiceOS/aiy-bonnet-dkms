@@ -3,9 +3,18 @@
 The buzzer of the bonnet is passive and connects to Pi GPIO22. The overlay `aiy-buzzer` makes two devices:
 
 - `pwm-gpio` toggles GPIO22 from a kernel high-resolution timer (software PWM).
-- `pwm-beeper` uses that PWM and is an input device that plays `EV_SND` events.
+- `aiy-buzzer` is a node with the property `pwms` that points to that PWM.
 
-The `aiy-patterns` driver sends its tones to the first input device that can play `SND_TONE`.
+The `aiy-patterns` driver owns the PWM. It sets the period from the tone and the duty cycle from the `volume` option. Without the node `aiy-buzzer`, the driver has no buzzer, and a write to `sound` gives the error `No such device`.
+
+## Volume
+
+The option `volume` (0 to 100, default 50) sets the loudness. The duty cycle is `volume / 2` percent, so 100 gives the maximum 50 % and 0 is silent. A lower value is quieter. The change applies to the next tone.
+
+```bash
+echo 10 | sudo tee /sys/module/aiy_patterns/parameters/volume
+echo 'options aiy-patterns volume=10' | sudo tee -a /etc/modprobe.d/aiy-patterns-midi.conf
+```
 
 ## Sound files
 
@@ -44,16 +53,6 @@ echo heartbeat > $D/sound
 echo off > $D/sound
 ```
 
-## Direct tones
-
-A program can also play a tone through the input device. Find it by name:
-
-```bash
-grep -l pwm-beeper /sys/class/input/input*/name
-```
-
-Write an `EV_SND` event with the code `SND_TONE` and the frequency in Hz as the value to its `/dev/input/eventN` file. The value 0 stops the tone. The tones of `aiy-patterns` and the tones of a program go to the same buzzer, so the last one wins.
-
 ## MIDI synth
 
 With the module option `midi=1`, the `aiy-patterns` driver registers an ALSA card `AIY Buzzer` with one MIDI output port. The port plays notes on the buzzer. No daemon is necessary. The option is off by default. The driver registers the card after the probe, so a fault in the card does not stop the LED driver or the boot.
@@ -75,7 +74,7 @@ The buzzer plays one note at a time. The driver does these steps:
 - Pitch bend: plus or minus 2 semitones.
 - Controllers 120 (all sound off) and 123 (all notes off) stop the notes. Controller 121 resets the pitch bend. The system reset byte `FF` resets all.
 - Channel 10 (drums) is ignored.
-- Velocity does not change the volume. `pwm-beeper` always uses a duty cycle of 50 %.
+- Velocity does not change the volume. The option `volume` sets it for all notes.
 
 When the last program closes the port, the buzzer stops.
 
@@ -127,10 +126,10 @@ With `midi_drums=1`, a note on channel 10 starts a short effect that takes over 
 | 49, 51, 52, 53, 55, 57, 59 (crash, ride) | High noise for 150 ms |
 | other notes | Noise tick of 8 ms |
 
-The pitch changes every 0.7 ms. Noise uses a 16-bit LFSR to pick each pitch. The buzzer has one tone and no volume control, so the velocity does not change the sound. With `midi_led` set to `note` or `channel`, each hit flashes the LED white, and the velocity sets the level.
+The pitch changes every 0.7 ms. Noise uses a 16-bit LFSR to pick each pitch. The buzzer has one tone, so the velocity does not change the sound. With `midi_led` set to `note` or `channel`, each hit flashes the LED white, and the velocity sets the level.
 
 ### Timing
 
 A tone change reaches GPIO22 approximately 2 ms after the event (measured on a Pi Zero, with outliers to 12 ms). An arpeggio step of less than 10 ms does not sound as separate notes.
 
-The tones of the MIDI port, the sound patterns and other programs go to the same buzzer, so the last one wins.
+The tones of the MIDI port and the sound patterns go to the same buzzer, so the last one wins.
