@@ -1,0 +1,25 @@
+name: Build
+on:
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential device-tree-compiler linux-headers-$(uname -r)
+      - name: Build the kernel modules
+        run: |
+          make -C /lib/modules/$(uname -r)/build M=$PWD/driver W=1 modules 2>&1 | tee build.log
+          if grep -q 'warning:' build.log; then echo 'compiler warnings found'; exit 1; fi
+      - name: Compile the overlays
+        run: |
+          for f in overlays/*-overlay.dts; do dtc -@ -q -I dts -O dtb -o /dev/null "$f"; done
+      - name: Check the shell scripts
+        run: |
+          for f in $(git ls-files '*.sh'); do sh -n "$f"; done
+
