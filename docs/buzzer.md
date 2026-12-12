@@ -11,14 +11,22 @@ The `aiy-patterns` driver owns the PWM. It sets the period from the tone and the
 
 The volume has two channels: the melody and the drums. Melody covers the MIDI notes and all other tones (sounds and boot chirp). Drums cover the MIDI drum effects. The duty cycle of a tone is `volume / 2` percent, so 100 gives the maximum 50 % and 0 is silent. A change applies from the next tone.
 
-With `midi=1`, the ALSA card `AIY Buzzer` has four mixer controls. `alsamixer -c <card>` shows them.
+## Mixer controls
 
-| Control | Values | Effect |
-| :--- | :--- | :--- |
-| `Melody Playback Volume` | 0 to 100 | The volume of the melody |
-| `Melody Playback Switch` | on, off | Off mutes the melody |
-| `Drums Playback Volume` | 0 to 100 | The volume of the drums. It does not depend on the melody volume |
-| `Drums Playback Switch` | on, off | Off mutes the drums |
+With `midi=1`, the ALSA card `AIY Buzzer` has these mixer controls. Each control that matches an option reads and writes the same variable as the option, so a change in one shows in the other. A change applies from the next tone or MIDI message.
+
+| Control | Values | Option | Effect |
+| :--- | :--- | :--- | :--- |
+| `Melody Playback Volume` | 0 to 100 | `volume` (initial) | The volume of the melody |
+| `Melody Playback Switch` | on, off | none | Off mutes the melody |
+| `Drums Playback Volume` | 0 to 100 | `drum_volume` (initial) | The volume of the drums. It does not depend on the melody volume |
+| `Drums Playback Switch` | on, off | `midi_drums` | On plays channel 10 as drum effects. Off plays no drum effects, and channel 10 is silent unless `MIDI Channel` is 10 |
+| `MIDI LED Mode` | Off, Note, Channel | `midi_led` | What the button LED shows. See [MIDI LED](#midi-led) |
+| `MIDI Note Mode` | highest, last, arpeggio | `midi_mode` | The note that sounds when notes overlap |
+| `MIDI Channel` | All, 1 to 16 | `midi_channel` | Play only this channel. All plays every channel except 10 |
+| `MIDI Arpeggio Step Playback Volume` | 10 to 200 | `midi_arpeggio_ms` | The time of each note in `arpeggio` mode, in ms |
+
+`alsamixer -c <card>` shows the volumes, the switches and the enumerated controls. A plain integer control without `Volume` or `Switch` in its name shows only in `amixer`, so the arpeggio step has `Playback Volume` in its name. Its value is a time in ms, not a level.
 
 ```bash
 amixer -c AIYBuzzer sset 'Melody' 10
@@ -26,7 +34,7 @@ amixer -c AIYBuzzer sset 'Drums' 4
 sudo alsactl store AIYBuzzer      # keep the values over a reboot
 ```
 
-The module options `volume` and `drum_volume` (0 to 100, default 50, set at load time only) give the initial values of the volume controls. The switches start on. `alsactl restore` at boot sets the stored values. Without `midi=1`, the options are the only volume setting.
+The module options `volume` and `drum_volume` (0 to 100, default 50, set at load time only) give the initial values of the volume controls. The melody switch starts on. `alsactl restore` at boot sets the stored values. Without `midi=1`, the options are the only volume setting.
 
 ```bash
 echo 'options aiy-patterns volume=10 drum_volume=4' | sudo tee -a /etc/modprobe.d/aiy-patterns-midi.conf

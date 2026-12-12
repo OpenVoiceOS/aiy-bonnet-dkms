@@ -155,7 +155,7 @@ MODULE_PARM_DESC(drum_volume, "Initial volume of the MIDI drum effects, 0-100");
 
 /* Mixer state: index 0 melody and all non-MIDI tones, index 1 drums. */
 static int vol[2] = { 50, 50 };
-static bool on[2] = { true, true };
+static bool melody_on = true;
 
 /* The pwm-gpio chip is atomic, so the hrtimers of the MIDI synth can call this. */
 static int aiy_send_tone(int hz, bool drum)
@@ -172,7 +172,7 @@ static int aiy_send_tone(int hz, bool drum)
 			int ch = drum;
 
 			state.period = NSEC_PER_SEC / hz;
-			state.duty_cycle = READ_ONCE(on[ch]) ?
+			state.duty_cycle = (drum || READ_ONCE(melody_on)) ?
 				div_u64((u64)state.period * READ_ONCE(vol[ch]), 200) : 0;
 		}
 		ret = pwm_apply_atomic(buzzer, &state);
@@ -1073,16 +1073,40 @@ MODULE_PARM_DESC(midi_index, "ALSA card index of the MIDI synth");
 static uint midi_channel;
 module_param(midi_channel, uint, 0644);
 MODULE_PARM_DESC(midi_channel, "Play only this MIDI channel, 1-16; 0 plays all channels but 10 (drums)");
-static char *midi_mode = "highest";
-module_param(midi_mode, charp, 0644);
-MODULE_PARM_DESC(midi_mode, "Note that sounds when notes overlap: highest, last or arpeggio");
 static uint midi_arpeggio_ms = 30;
 module_param(midi_arpeggio_ms, uint, 0644);
 MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
 
 enum { MIDI_LED_OFF, MIDI_LED_NOTE, MIDI_LED_CHANNEL };
 static const char * const midi_led_modes[] = { "off", "note", "channel" };
-static int midi_led;
+static uint midi_led;
+
+enum { MIDI_MODE_HIGHEST, MIDI_MODE_LAST, MIDI_MODE_ARPEGGIO };
+static const char * const midi_note_modes[] = { "highest", "last", "arpeggio" };
+static uint midi_mode;
+
+static int midi_mode_set(const char *val, const struct kernel_param *kp)
+{
+	for (int i = 0; i < ARRAY_SIZE(midi_note_modes); i++) {
+		if (sysfs_streq(val, midi_note_modes[i])) {
+			WRITE_ONCE(midi_mode, i);
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static int midi_mode_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", midi_note_modes[READ_ONCE(midi_mode)]);
+}
+
+static const struct kernel_param_ops midi_mode_ops = {
+	.set = midi_mode_set,
+	.get = midi_mode_get,
+};
+module_param_cb(midi_mode, &midi_mode_ops, NULL, 0644);
+MODULE_PARM_DESC(midi_mode, "Note that sounds when notes overlap: highest, last or arpeggio");
 
 static int midi_led_set(const char *val, const struct kernel_param *kp)
 {
@@ -1174,7 +1198,7 @@ static int aiy_midi_hz(int note, int bend)
 
 static bool aiy_midi_arpeggio(void)
 {
-	return sysfs_streq(midi_mode, "arpeggio");
+	return READ_ONCE(midi_mode) == MIDI_MODE_ARPEGGIO;
 }
 
 /* Caller holds m->lock. */
@@ -1182,7 +1206,7 @@ static int aiy_midi_pick(struct aiy_midi *m)
 {
 	int best = m->count - 1;
 
-	if (sysfs_streq(midi_mode, "highest")) {
+	if (READ_ONCE(midi_mode) == MIDI_MODE_HIGHEST) {
 		for (int i = 0; i < m->count; i++)
 			if (m->note[i] > m->note[best])
 				best = i;
@@ -1247,7 +1271,7 @@ static void aiy_midi_update(struct aiy_midi *m)
 	aiy_midi_light(m);
 	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
 		hrtimer_start(&m->arp_timer,
-			      ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)),
+			      ms_to_ktime(clamp(READ_ONCE(midi_arpeggio_ms), 10U, 200U)),
 			      HRTIMER_MODE_REL);
 }
 
@@ -1271,7 +1295,7 @@ static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
 	spin_unlock_irqrestore(&m->lock, flags);
 	if (!more)
 		return HRTIMER_NORESTART;
-	hrtimer_forward_now(t, ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)));
+	hrtimer_forward_now(t, ms_to_ktime(clamp(READ_ONCE(midi_arpeggio_ms), 10U, 200U)));
 	return HRTIMER_RESTART;
 }
 
@@ -1376,15 +1400,17 @@ static void aiy_midi_reset(struct aiy_midi *m)
 static void aiy_midi_message(struct aiy_midi *m)
 {
 	int ch = m->status & 0x0f, a = m->data[0], b = m->data[1];
+	uint chan;
 
-	if (midi_drums && ch == MIDI_DRUMS) {
+	if (READ_ONCE(midi_drums) && ch == MIDI_DRUMS) {
 		if ((m->status & 0xf0) == 0x90 && b) {
 			aiy_midi_drum_start(m, a, b);
 			aiy_midi_drum_tone(m);
 		}
 		return;
 	}
-	if (midi_channel ? ch != midi_channel - 1 : ch == MIDI_DRUMS)
+	chan = READ_ONCE(midi_channel);
+	if (chan ? ch != chan - 1 : ch == MIDI_DRUMS)
 		return;
 	switch (m->status & 0xf0) {
 	case 0x90:
@@ -1535,29 +1561,118 @@ static int aiy_vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 
 static int aiy_sw_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 {
-	v->value.integer.value[0] = READ_ONCE(on[k->private_value]);
+	v->value.integer.value[0] = READ_ONCE(melody_on);
 	return 0;
 }
 
 static int aiy_sw_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
 {
 	bool val = v->value.integer.value[0];
-	bool changed = val != on[k->private_value];
+	bool changed = val != melody_on;
 
-	WRITE_ONCE(on[k->private_value], val);
+	WRITE_ONCE(melody_on, val);
 	return changed;
 }
 
-/* Changes apply from the next tone. */
+/* The drums switch is the option midi_drums. */
+static int aiy_drums_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = READ_ONCE(midi_drums);
+	return 0;
+}
+
+static int aiy_drums_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	bool val = v->value.integer.value[0];
+	bool changed = val != midi_drums;
+
+	WRITE_ONCE(midi_drums, val);
+	return changed;
+}
+
+/* Arpeggio step in ms, the option midi_arpeggio_ms. */
+static int aiy_arp_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
+{
+	i->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	i->count = 1;
+	i->value.integer.min = 10;
+	i->value.integer.max = 200;
+	return 0;
+}
+
+static int aiy_arp_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = clamp(READ_ONCE(midi_arpeggio_ms), 10U, 200U);
+	return 0;
+}
+
+static int aiy_arp_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	uint val = clamp_val(v->value.integer.value[0], 10, 200);
+	bool changed = val != clamp(midi_arpeggio_ms, 10U, 200U);
+
+	WRITE_ONCE(midi_arpeggio_ms, val);
+	return changed;
+}
+
+/* Enumerated controls: each one is an option that holds an index. */
+static const char * const midi_channel_names[] = {
+	"All", "1", "2", "3", "4", "5", "6", "7", "8",
+	"9", "10", "11", "12", "13", "14", "15", "16",
+};
+
+static const struct aiy_enum {
+	const char * const *names;
+	unsigned int n;
+	uint *var;
+} aiy_enums[] = {
+	{ midi_led_modes, ARRAY_SIZE(midi_led_modes), &midi_led },
+	{ midi_note_modes, ARRAY_SIZE(midi_note_modes), &midi_mode },
+	{ midi_channel_names, ARRAY_SIZE(midi_channel_names), &midi_channel },
+};
+
+static int aiy_enum_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
+{
+	const struct aiy_enum *e = &aiy_enums[k->private_value];
+
+	return snd_ctl_enum_info(i, 1, e->n, e->names);
+}
+
+static int aiy_enum_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	const struct aiy_enum *e = &aiy_enums[k->private_value];
+
+	v->value.enumerated.item[0] = min(READ_ONCE(*e->var), e->n - 1);
+	return 0;
+}
+
+static int aiy_enum_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	const struct aiy_enum *e = &aiy_enums[k->private_value];
+	uint val = v->value.enumerated.item[0];
+
+	if (val >= e->n)
+		return -EINVAL;
+	if (val == *e->var)
+		return 0;
+	WRITE_ONCE(*e->var, val);
+	return 1;
+}
+
+#define AIY_CTL(_name, _pv, _info, _get, _put) \
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = _name, .private_value = _pv, \
+	  .info = _info, .get = _get, .put = _put }
+
+/* Changes apply from the next tone or MIDI message. */
 static const struct snd_kcontrol_new aiy_controls[] = {
-	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Melody Playback Volume", .private_value = 0,
-	  .info = aiy_vol_info, .get = aiy_vol_get, .put = aiy_vol_put },
-	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Melody Playback Switch", .private_value = 0,
-	  .info = snd_ctl_boolean_mono_info, .get = aiy_sw_get, .put = aiy_sw_put },
-	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Drums Playback Volume", .private_value = 1,
-	  .info = aiy_vol_info, .get = aiy_vol_get, .put = aiy_vol_put },
-	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Drums Playback Switch", .private_value = 1,
-	  .info = snd_ctl_boolean_mono_info, .get = aiy_sw_get, .put = aiy_sw_put },
+	AIY_CTL("Melody Playback Volume", 0, aiy_vol_info, aiy_vol_get, aiy_vol_put),
+	AIY_CTL("Melody Playback Switch", 0, snd_ctl_boolean_mono_info, aiy_sw_get, aiy_sw_put),
+	AIY_CTL("Drums Playback Volume", 1, aiy_vol_info, aiy_vol_get, aiy_vol_put),
+	AIY_CTL("Drums Playback Switch", 0, snd_ctl_boolean_mono_info, aiy_drums_get, aiy_drums_put),
+	AIY_CTL("MIDI LED Mode", 0, aiy_enum_info, aiy_enum_get, aiy_enum_put),
+	AIY_CTL("MIDI Note Mode", 1, aiy_enum_info, aiy_enum_get, aiy_enum_put),
+	AIY_CTL("MIDI Channel", 2, aiy_enum_info, aiy_enum_get, aiy_enum_put),
+	AIY_CTL("MIDI Arpeggio Step Playback Volume", 0, aiy_arp_info, aiy_arp_get, aiy_arp_put),
 };
 
 /*
