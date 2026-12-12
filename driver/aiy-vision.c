@@ -370,11 +370,11 @@ static int transaction_alloc(visionbonnet_t *bonnet,
     return -EBUSY;
   }
 
-  cdebug(bonnet, "Allocating %d byte buffer for tid=%u\n",
+  cdebug(bonnet, "Allocating %zu byte buffer for tid=%u\n",
          buffer_len, transaction_id(bonnet, tr));
   tr->buffer = (char *)vmalloc(max(MAX_SPI_TRANSFER_SIZE, buffer_len));
   if (!tr->buffer) {
-    dev_err(dev, "Out of memory, %u b buffer\n", buffer_len);
+    dev_err(dev, "Out of memory, %zu b buffer\n", buffer_len);
     return -ENOMEM;
   }
   tr->buffer_len = buffer_len;
