@@ -147,8 +147,12 @@ static unsigned int volume = 50;
 module_param(volume, uint, 0644);
 MODULE_PARM_DESC(volume, "Buzzer volume, 0-100; 50 is a duty cycle of 25 %, 100 of 50 %");
 
+static unsigned int drum_volume = 50;
+module_param(drum_volume, uint, 0644);
+MODULE_PARM_DESC(drum_volume, "Volume of the MIDI drum effects, 0-100, in percent of volume");
+
 /* The pwm-gpio chip is atomic, so the hrtimers of the MIDI synth can call this. */
-static int aiy_send_tone(int hz)
+static int aiy_send_tone(int hz, bool drum)
 {
 	struct pwm_state state;
 	unsigned long flags;
@@ -160,7 +164,8 @@ static int aiy_send_tone(int hz)
 		state.enabled = hz > 0;
 		if (hz > 0) {
 			state.period = NSEC_PER_SEC / hz;
-			state.duty_cycle = div_u64((u64)state.period * min(volume, 100U), 200);
+			state.duty_cycle = div_u64((u64)state.period * min(volume, 100U) *
+						   (drum ? min(drum_volume, 100U) : 100), 20000);
 		}
 		ret = pwm_apply_atomic(buzzer, &state);
 	}
@@ -589,7 +594,7 @@ static void aiy_sound_tick(struct work_struct *work)
 		p->sound = SND_OFF;
 		hz = 0;
 	}
-	if (hz != p->tone && !aiy_send_tone(hz))
+	if (hz != p->tone && !aiy_send_tone(hz, false))
 		p->tone = hz;
 	if (p->sound != SND_OFF)
 		schedule_delayed_work(&p->sound_work, msecs_to_jiffies(SOUND_TICK_MS));
@@ -1036,7 +1041,7 @@ static void aiy_stop(void *data)
 	for (int c = 0; c < 3; c++)
 		p->last[c] = -1;
 	aiy_show(p, 0);
-	aiy_send_tone(0);
+	aiy_send_tone(0, false);
 	p->tone = 0;
 }
 
@@ -1229,7 +1234,7 @@ static void aiy_midi_update(struct aiy_midi *m)
 		i = aiy_midi_pick(m);
 		hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 	}
-	if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz))
+	if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false))
 		m->tone = hz;
 	aiy_midi_light(m);
 	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
@@ -1251,7 +1256,7 @@ static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
 		int i = aiy_midi_pick(m);
 		int hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 
-		if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz))
+		if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false))
 			m->tone = hz;
 	}
 	aiy_midi_light(m);
@@ -1309,7 +1314,7 @@ static void aiy_midi_drum_tone(struct aiy_midi *m)
 	} else {
 		hz = m->drum_hz0 + (m->drum_hz1 - m->drum_hz0) * m->drum_step / m->drum_steps;
 	}
-	if (!aiy_send_tone(hz))
+	if (!aiy_send_tone(hz, true))
 		m->tone = hz;
 }
 
@@ -1482,7 +1487,7 @@ static void aiy_midi_free(struct snd_card *card)
 	m->led = 0;
 	cancel_work_sync(&m->led_work);
 	aiy_midi_led(&m->led_work);
-	aiy_send_tone(0);
+	aiy_send_tone(0, false);
 }
 
 /* Caller makes sure that aiy_midi_create does not run. */

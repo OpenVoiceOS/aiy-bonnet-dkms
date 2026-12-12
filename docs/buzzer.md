@@ -11,9 +11,11 @@ The `aiy-patterns` driver owns the PWM. It sets the period from the tone and the
 
 The option `volume` (0 to 100, default 50) sets the loudness. The duty cycle is `volume / 2` percent, so 100 gives the maximum 50 % and 0 is silent. A lower value is quieter. The change applies to the next tone.
 
+The option `drum_volume` (0 to 100, default 50) sets the loudness of the MIDI drum effects as a percent of `volume`. The value 100 makes the drums as loud as the melody, and 50 makes them half as loud.
+
 ```bash
 echo 10 | sudo tee /sys/module/aiy_patterns/parameters/volume
-echo 'options aiy-patterns volume=10' | sudo tee -a /etc/modprobe.d/aiy-patterns-midi.conf
+echo 'options aiy-patterns volume=10 drum_volume=40' | sudo tee -a /etc/modprobe.d/aiy-patterns-midi.conf
 ```
 
 ## Sound files
@@ -90,6 +92,8 @@ These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
 | `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
 | `midi_led` | `off`, `note`, `channel` | `off` | Light the button LED with the notes. See [MIDI LED](#midi-led) |
 | `midi_drums` | 0, 1 | 0 | Play channel 10 as drum effects. See [MIDI drums](#midi-drums) |
+| `volume` | 0 to 100 | 50 | The loudness of all tones. See [Volume](#volume) |
+| `drum_volume` | 0 to 100 | 50 | The loudness of the drum effects, in percent of `volume` |
 | `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
 
 For a song with many tracks, use `midi_channel` to play only the melody track, or `midi_mode=highest` to play the top note of all tracks.
