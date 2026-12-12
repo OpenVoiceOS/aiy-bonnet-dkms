@@ -112,7 +112,7 @@ With `midi_drums=1`, a note on channel 10 starts a short effect that takes over 
 | Note | Effect |
 | :--- | :--- |
 | 35, 36 (kick) | Pitch drop from 160 Hz to 50 Hz in 50 ms |
-| 41, 43, 45, 47, 48, 50 (toms) | Pitch drop to 50 Hz in 50 ms, from 100 Hz (note 41) to 175 Hz (note 50) |
+| 41, 43, 45, 47, 48, 50 (toms) | Pitch drop to 50 Hz in 50 ms, from 100 Hz (note 41) to 235 Hz (note 50) |
 | 38, 40 (snare) | Noise for 70 ms |
 | 42, 44 (closed hat) | High noise for 15 ms |
 | 46 (open hat) | High noise for 60 ms |
