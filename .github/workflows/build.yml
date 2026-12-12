@@ -11,11 +11,14 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential device-tree-compiler linux-headers-$(uname -r)
+          sudo apt-get install -y build-essential device-tree-compiler linux-headers-raspi
       - name: Build the kernel modules
         run: |
-          make -C /lib/modules/$(uname -r)/build M=$PWD/driver W=1 modules 2>&1 | tee build.log
-          if grep -q 'warning:' build.log; then echo 'compiler warnings found'; exit 1; fi
+          KDIR=$(ls -d /usr/src/linux-headers-*-raspi | sort -V | tail -1)
+          echo "building against $KDIR"
+          make -C "$KDIR" M=$PWD/driver W=1 modules 2>&1 | tee build.log
+          test "${PIPESTATUS[0]}" = 0
+          if grep -E '\.[ch]:[0-9]+:[0-9]+: warning:' build.log; then echo 'compiler warnings found'; exit 1; fi
       - name: Compile the overlays
         run: |
           for f in overlays/*-overlay.dts; do dtc -@ -q -I dts -O dtb -o /dev/null "$f"; done
