@@ -89,9 +89,20 @@ These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
 | `midi_mode` | `highest`, `last`, `arpeggio` | `highest` | The note that sounds when notes overlap: the highest note, the last note, or each held note in turn |
 | `midi_arpeggio_ms` | 10 to 200 | 30 | The time of each note in `arpeggio` mode |
 | `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
+| `midi_led` | 0, 1 | 0 | Light the button LED with the notes. See [MIDI LED](#midi-led) |
 | `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
 
 For a song with many tracks, use `midi_channel` to play only the melody track, or `midi_mode=highest` to play the top note of all tracks.
+
+### MIDI LED
+
+With `midi_led=1`, the LED shows the note that sounds. The pitch class gives the hue: C is red, and the hue turns through the 12 notes of the octave. The velocity of the note gives the level. When no note is held, the LED is off. `pattern_brightness` scales the level.
+
+The LED shows notes only while the `pattern` is `off`. A running pattern or boot stage keeps the LED, and the notes do not change it. This keeps the boot stages and the ready state unchanged. When a note ends, the driver does not restore a pattern, because none ran. A write to an LED file in `/sys/class/leds` takes the LED from the driver until the next note.
+
+```bash
+echo 1 | sudo tee /sys/module/aiy_patterns/parameters/midi_led
+```
 
 ### Timing
 

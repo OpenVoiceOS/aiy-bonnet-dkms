@@ -1018,10 +1018,18 @@ static uint midi_arpeggio_ms = 30;
 module_param(midi_arpeggio_ms, uint, 0644);
 MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
 
+static bool midi_led;
+module_param(midi_led, bool, 0644);
+MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs");
+
 struct aiy_midi {
+	struct aiy_patterns *p;
+	struct work_struct led_work;	/* the LED needs p->lock, a mutex */
+	u32 led;		/* 0xRRGGBB the LED shows, 0 for off; guarded by lock */
 	spinlock_t lock;
 	u8 note[MIDI_MAX_NOTES];	/* held notes, oldest first */
 	u8 note_ch[MIDI_MAX_NOTES];
+	u8 vel[MIDI_MAX_NOTES];
 	int count;
 	int bend[16];		/* -8192..8191 per channel */
 	int arp_step;
@@ -1079,6 +1087,42 @@ static int aiy_midi_pick(struct aiy_midi *m)
 	return best;
 }
 
+/* Caller holds m->lock. The hue is the pitch class, the level is the velocity. */
+static void aiy_midi_light(struct aiy_midi *m)
+{
+	u32 rgb = 0;
+
+	if (midi_led && m->count) {
+		int i = aiy_midi_pick(m);
+
+		rgb = aiy_scale(aiy_hue_rgb(m->note[i] % 12 * HUE_STEPS / 12), m->vel[i] * 2);
+	}
+	if (rgb != m->led) {
+		m->led = rgb;
+		schedule_work(&m->led_work);
+	}
+}
+
+/*
+ * A running pattern or stage keeps the LED. A write to an LED file ends the
+ * light until the next note, like it ends a pattern.
+ */
+static void aiy_midi_led(struct work_struct *work)
+{
+	struct aiy_midi *m = container_of(work, struct aiy_midi, led_work);
+	struct aiy_patterns *p = m->p;
+	unsigned long flags;
+	u32 rgb;
+
+	spin_lock_irqsave(&m->lock, flags);
+	rgb = m->led;
+	spin_unlock_irqrestore(&m->lock, flags);
+
+	guard(mutex)(&p->lock);
+	if (p->pattern == PAT_OFF && !p->stopped)
+		aiy_show(p, rgb);
+}
+
 /* Caller holds m->lock. */
 static void aiy_midi_update(struct aiy_midi *m)
 {
@@ -1090,6 +1134,7 @@ static void aiy_midi_update(struct aiy_midi *m)
 	}
 	if (hz != m->tone && !aiy_send_tone(hz))
 		m->tone = hz;
+	aiy_midi_light(m);
 	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
 		hrtimer_start(&m->arp_timer,
 			      ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)),
@@ -1112,6 +1157,7 @@ static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
 		if (hz != m->tone && !aiy_send_tone(hz))
 			m->tone = hz;
 	}
+	aiy_midi_light(m);
 	spin_unlock_irqrestore(&m->lock, flags);
 	if (!more)
 		return HRTIMER_NORESTART;
@@ -1127,6 +1173,7 @@ static void aiy_midi_note_off(struct aiy_midi *m, int ch, int note)
 			continue;
 		memmove(&m->note[i], &m->note[i + 1], m->count - i - 1);
 		memmove(&m->note_ch[i], &m->note_ch[i + 1], m->count - i - 1);
+		memmove(&m->vel[i], &m->vel[i + 1], m->count - i - 1);
 		m->count--;
 		return;
 	}
@@ -1158,6 +1205,7 @@ static void aiy_midi_message(struct aiy_midi *m)
 			aiy_midi_note_off(m, m->note_ch[0], m->note[0]);
 		m->note[m->count] = a;
 		m->note_ch[m->count] = ch;
+		m->vel[m->count] = b;
 		m->count++;
 		break;
 	case 0x80:
@@ -1253,6 +1301,9 @@ static void aiy_midi_free(struct snd_card *card)
 	struct aiy_midi *m = card->private_data;
 
 	hrtimer_cancel(&m->arp_timer);
+	m->led = 0;
+	cancel_work_sync(&m->led_work);
+	aiy_midi_led(&m->led_work);
 	aiy_send_tone(0);
 }
 
@@ -1294,6 +1345,8 @@ static void aiy_midi_create(struct work_struct *work)
 		goto fail;
 	p->midi_card = card;
 	m = card->private_data;
+	m->p = p;
+	INIT_WORK(&m->led_work, aiy_midi_led);
 	spin_lock_init(&m->lock);
 	hrtimer_init(&m->arp_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	m->arp_timer.function = aiy_midi_arp_step;
