@@ -22,7 +22,7 @@ The pattern files and pattern names are the same as in `leds-sj201`, so the same
 | `pwm-aiy-io` | The PWM channels of the bonnet MCU |
 | `aiy-adc` | The ADC channels of the bonnet MCU (IIO) |
 | `leds-ktd202x` | The KTD2026 LED driver: button RGB LED and privacy LED |
-| `aiy-vision` | The Movidius vision processor on SPI |
+| `aiy-vision` | The Movidius Myriad 2 vision processor (Intel) on SPI |
 | `aiy-patterns` | Light patterns on the button LED, tone patterns on the buzzer |
 
 ## Documentation
