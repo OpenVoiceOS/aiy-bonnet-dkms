@@ -9,9 +9,11 @@ During boot the button LED is a progress light. The driver renders each stage. U
 | `sysinit` | `aiy-stage@sysinit.service` | `progress` 40 %, blue |
 | `basic` | `aiy-stage@basic.service` | `progress` 55 %, blue |
 | `network-online` | `aiy-stage@network-online.service` | `progress` 75 %, cyan |
-| `multi-user` | `aiy-stage@multi-user.service` | `progress` 90 %, cyan, and one chirp |
-| `ready` | A program, for example OVOS | `progress` 100 %, green |
+| `multi-user` | `aiy-stage@multi-user.service` | `progress` 90 %, cyan |
+| `ready` | The driver, after `multi-user` | `progress` 100 %, green, and one chirp |
 | `shutdown` | Each stage unit when it stops | `wipe` in amber, 2 s |
+
+When the driver loads after a target, the stage unit of that target does not run, because the file `stage` does not exist yet (`ConditionPathExists`). The LED then starts at a later stage.
 
 A boot stage changes the LED only while the LED shows `pulse`, `breathe` or `progress`. Thus a stage that finishes late does not hide a pattern that a program set. The stage `shutdown` always changes the LED.
 
@@ -19,9 +21,9 @@ At the last step of reboot and power-off, the driver turns the LED and the buzze
 
 The module option `boot_animation=0` stops the pulse at probe. The option `boot_color=0xRRGGBB` sets its colour.
 
-When the driver shows `multi-user`, the buzzer plays one short `chirp` (160 ms). It plays once for each boot.
+The end of `multi-user.target` is the end of the boot. Thus the driver shows `ready` after `multi-user`, and the buzzer plays one short `chirp` (160 ms). It plays once for each boot. The driver turns the LED off 60 s after `ready`.
 
-The driver shows the stages in order and holds each stage for at least 1.5 s, so a fast boot still shows each stage. Stages only move forward: the driver ignores a stage that is not after the stage on the LED. When no program writes `ready` in the 60 s after `multi-user`, the driver turns the LED off.
+The driver shows the stages in order and holds each stage for at least 1.5 s, so a fast boot still shows each stage. Stages only move forward: the driver ignores a stage that is not after the stage on the LED.
 
 ## Check
 

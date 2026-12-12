@@ -123,6 +123,7 @@ struct aiy_patterns {
 	enum aiy_sound sound;
 	u32 sound_period_ms;
 	int tone;		/* the tone last sent, Hz */
+	bool sound_new;		/* the first tick sets sound_start */
 	ktime_t sound_start;
 	struct delayed_work stage_work;
 	unsigned long stages_queued;	/* bit i: stage i was written and waits */
@@ -525,6 +526,11 @@ static void aiy_sound_tick(struct work_struct *work)
 	int hz;
 
 	guard(mutex)(&p->lock);
+	/* A late first tick under load must not skip a short sound. */
+	if (p->sound_new) {
+		p->sound_start = ktime_get();
+		p->sound_new = false;
+	}
 	s = &sounds[p->sound];
 	t = min_t(s64, ktime_ms_delta(ktime_get(), p->sound_start), U32_MAX);
 	if (s->repeat)
@@ -751,7 +757,7 @@ static ssize_t sound_store(struct device *dev, struct device_attribute *attr,
 	guard(mutex)(&p->lock);
 	/* A one-shot sound starts again on each write. */
 	p->sound = snd;
-	p->sound_start = ktime_get();
+	p->sound_new = true;
 	mod_delayed_work(system_wq, &p->sound_work, 0);
 	return count;
 }
@@ -810,8 +816,9 @@ static const struct {
 };
 
 #define STAGE_MULTI_USER	4
+#define STAGE_READY		5
 #define STAGE_HOLD_MS		1500	/* each stage stays visible at least this long */
-#define STAGE_IDLE_MS		60000	/* no "ready" this long after multi-user: LED off */
+#define STAGE_IDLE_MS		60000	/* LED off this long after ready */
 
 /* Caller holds p->lock. */
 static void aiy_show_stage(struct aiy_patterns *p, int i)
@@ -838,8 +845,9 @@ static unsigned long aiy_stage_delay(struct aiy_patterns *p)
 
 /*
  * Shows the queued stages in order and holds each STAGE_HOLD_MS, so that a
- * fast boot still shows every stage. Without "ready" the LED goes off
- * STAGE_IDLE_MS after multi-user.
+ * fast boot still shows every stage. The end of multi-user.target is the end
+ * of the boot, so "ready" follows "multi-user" without a write. The LED goes
+ * off STAGE_IDLE_MS after "ready".
  */
 static void aiy_stage_next(struct work_struct *work)
 {
@@ -858,19 +866,21 @@ static void aiy_stage_next(struct work_struct *work)
 		i = __ffs(p->stages_queued);
 		p->stages_queued &= ~BIT(i);
 		aiy_show_stage(p, i);
-		if (i == STAGE_MULTI_USER && !p->chirped && aiy_have_beeper()) {
+		if (i == STAGE_MULTI_USER)
+			p->stages_queued |= BIT(STAGE_READY);
+		if (i == STAGE_READY && !p->chirped && aiy_have_beeper()) {
 			/* One short chirp per boot when the system is up. */
 			p->chirped = true;
 			p->sound = SND_CHIRP;
-			p->sound_start = ktime_get();
+			p->sound_new = true;
 			mod_delayed_work(system_wq, &p->sound_work, 0);
 		}
 		p->stage_hold_end = jiffies + msecs_to_jiffies(STAGE_HOLD_MS);
 		schedule_delayed_work(&p->stage_work, msecs_to_jiffies(STAGE_HOLD_MS));
-	} else if (p->stage_shown == STAGE_MULTI_USER && !p->stage_idle_armed) {
+	} else if (p->stage_shown == STAGE_READY && !p->stage_idle_armed) {
 		p->stage_idle_armed = true;
 		schedule_delayed_work(&p->stage_work, msecs_to_jiffies(STAGE_IDLE_MS));
-	} else if (p->stage_shown == STAGE_MULTI_USER && p->pattern == PAT_PROGRESS) {
+	} else if (p->stage_shown == STAGE_READY && p->pattern == PAT_PROGRESS) {
 		p->pattern = PAT_OFF;
 		aiy_apply(p);
 	}
@@ -1337,6 +1347,8 @@ static int aiy_probe(struct platform_device *pdev)
 	INIT_WORK(&p->midi_work, aiy_midi_create);
 	p->dev = dev;
 	p->stage_shown = -1;
+	/* jiffies start 5 min before the wrap, so 0 is not a past time. */
+	p->stage_hold_end = jiffies;
 	p->color = boot_color & 0xffffff;
 	p->brightness = 255;
 	p->period_ms = PERIOD_DEFAULT_MS;
