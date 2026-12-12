@@ -1018,7 +1018,7 @@ static uint midi_arpeggio_ms = 30;
 module_param(midi_arpeggio_ms, uint, 0644);
 MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
 
-enum { LED_OFF, LED_NOTE, LED_CHANNEL };
+enum { MIDI_LED_OFF, MIDI_LED_NOTE, MIDI_LED_CHANNEL };
 static const char * const midi_led_modes[] = { "off", "note", "channel" };
 static int midi_led;
 
@@ -1036,7 +1036,7 @@ static int midi_led_set(const char *val, const struct kernel_param *kp)
 	/* The values of the former boolean option: 0, 1, n, y. */
 	i = kstrtobool(val, &on);
 	if (!i)
-		WRITE_ONCE(midi_led, on ? LED_NOTE : LED_OFF);
+		WRITE_ONCE(midi_led, on ? MIDI_LED_NOTE : MIDI_LED_OFF);
 	return i;
 }
 
@@ -1140,7 +1140,7 @@ static void aiy_midi_light(struct aiy_midi *m)
 		rgb = aiy_scale(0xffffff, m->drum_vel * 2);
 	} else if (mode && m->count) {
 		int i = aiy_midi_pick(m);
-		u32 hue = mode == LED_NOTE ? m->note[i] % 12 * HUE_STEPS / 12 :
+		u32 hue = mode == MIDI_LED_NOTE ? m->note[i] % 12 * HUE_STEPS / 12 :
 					     m->note_ch[i] * HUE_STEPS / 16;
 
 		rgb = aiy_scale(aiy_hue_rgb(hue), m->vel[i] * 2);
