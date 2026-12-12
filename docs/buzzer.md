@@ -89,7 +89,7 @@ These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
 | `midi_mode` | `highest`, `last`, `arpeggio` | `highest` | The note that sounds when notes overlap: the highest note, the last note, or each held note in turn |
 | `midi_arpeggio_ms` | 10 to 200 | 30 | The time of each note in `arpeggio` mode |
 | `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
-| `midi_led` | 0, 1 | 0 | Light the button LED with the notes. See [MIDI LED](#midi-led) |
+| `midi_led` | `off`, `note`, `channel` | `off` | Light the button LED with the notes. See [MIDI LED](#midi-led) |
 | `midi_drums` | 0, 1 | 0 | Play channel 10 as drum effects. See [MIDI drums](#midi-drums) |
 | `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
 
@@ -97,12 +97,20 @@ For a song with many tracks, use `midi_channel` to play only the melody track, o
 
 ### MIDI LED
 
-With `midi_led=1`, the LED shows the note that sounds. The pitch class gives the hue: C is red, and the hue turns through the 12 notes of the octave. The velocity of the note gives the level. When no note is held, the LED is off. `pattern_brightness` scales the level.
+With `midi_led` set to `note` or `channel`, the LED shows the note that sounds. The velocity of the note gives the level, and `pattern_brightness` scales it. When no note is held, the LED is off.
+
+| Value | Hue |
+| :--- | :--- |
+| `off` | The LED does not show notes. This is the default |
+| `note` | The pitch class: C is red, and the hue turns through the 12 notes of the octave |
+| `channel` | The MIDI channel of the note that sounds: 16 steps around the colour wheel, channel 1 red |
+
+The values `0` and `n` mean `off`. The values `1` and `y` mean `note`. Reading the option returns the name of the mode.
 
 The LED shows notes only while the `pattern` is `off`. A running pattern or boot stage keeps the LED, and the notes do not change it. This keeps the boot stages and the ready state unchanged. When a note ends, the driver does not restore a pattern, because none ran. A write to an LED file in `/sys/class/leds` takes the LED from the driver until the next note.
 
 ```bash
-echo 1 | sudo tee /sys/module/aiy_patterns/parameters/midi_led
+echo channel | sudo tee /sys/module/aiy_patterns/parameters/midi_led
 ```
 
 ### MIDI drums
@@ -119,7 +127,7 @@ With `midi_drums=1`, a note on channel 10 starts a short effect that takes over 
 | 49, 51, 52, 53, 55, 57, 59 (crash, ride) | High noise for 150 ms |
 | other notes | Noise tick of 8 ms |
 
-The pitch changes every 0.7 ms. Noise uses a 16-bit LFSR to pick each pitch. The buzzer has one tone and no volume control, so the velocity does not change the sound. With `midi_led=1`, each hit flashes the LED white, and the velocity sets the level.
+The pitch changes every 0.7 ms. Noise uses a 16-bit LFSR to pick each pitch. The buzzer has one tone and no volume control, so the velocity does not change the sound. With `midi_led` set to `note` or `channel`, each hit flashes the LED white, and the velocity sets the level.
 
 ### Timing
 

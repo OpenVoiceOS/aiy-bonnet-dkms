@@ -1018,9 +1018,39 @@ static uint midi_arpeggio_ms = 30;
 module_param(midi_arpeggio_ms, uint, 0644);
 MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
 
-static bool midi_led;
-module_param(midi_led, bool, 0644);
-MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs");
+enum { LED_OFF, LED_NOTE, LED_CHANNEL };
+static const char * const midi_led_modes[] = { "off", "note", "channel" };
+static int midi_led;
+
+static int midi_led_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(midi_led_modes); i++) {
+		if (sysfs_streq(val, midi_led_modes[i])) {
+			WRITE_ONCE(midi_led, i);
+			return 0;
+		}
+	}
+	/* The values of the former boolean option: 0, 1, n, y. */
+	i = kstrtobool(val, &on);
+	if (!i)
+		WRITE_ONCE(midi_led, on ? LED_NOTE : LED_OFF);
+	return i;
+}
+
+static int midi_led_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", midi_led_modes[READ_ONCE(midi_led)]);
+}
+
+static const struct kernel_param_ops midi_led_ops = {
+	.set = midi_led_set,
+	.get = midi_led_get,
+};
+module_param_cb(midi_led, &midi_led_ops, NULL, 0644);
+MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs: off, note (hue of the pitch class) or channel (hue of the MIDI channel)");
 
 static bool midi_drums;
 module_param(midi_drums, bool, 0644);
@@ -1100,17 +1130,20 @@ static int aiy_midi_pick(struct aiy_midi *m)
 	return best;
 }
 
-/* Caller holds m->lock. The hue is the pitch class, the level is the velocity. */
+/* Caller holds m->lock. The hue is the pitch class or the channel, the level is the velocity. */
 static void aiy_midi_light(struct aiy_midi *m)
 {
+	int mode = READ_ONCE(midi_led);
 	u32 rgb = 0;
 
-	if (midi_led && m->drum_steps) {
+	if (mode && m->drum_steps) {
 		rgb = aiy_scale(0xffffff, m->drum_vel * 2);
-	} else if (midi_led && m->count) {
+	} else if (mode && m->count) {
 		int i = aiy_midi_pick(m);
+		u32 hue = mode == LED_NOTE ? m->note[i] % 12 * HUE_STEPS / 12 :
+					     m->note_ch[i] * HUE_STEPS / 16;
 
-		rgb = aiy_scale(aiy_hue_rgb(m->note[i] % 12 * HUE_STEPS / 12), m->vel[i] * 2);
+		rgb = aiy_scale(aiy_hue_rgb(hue), m->vel[i] * 2);
 	}
 	if (rgb != m->led) {
 		m->led = rgb;
