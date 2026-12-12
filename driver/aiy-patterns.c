@@ -796,7 +796,8 @@ static ssize_t sound_period_ms_store(struct device *dev, struct device_attribute
 }
 
 /*
- * Boot and shutdown stages, written by the units aiy-stage@.service. A boot
+ * Boot and shutdown stages, written by aiy-stage@.service and
+ * aiy-stage-ready.service. A boot
  * stage changes the LED only while it shows a boot pattern, so a late stage
  * does not hide a state that userspace set. The stage index only grows.
  */
@@ -815,7 +816,6 @@ static const struct {
 	{ "shutdown", PAT_WIPE, 0xffa000, 0x000000, 0, 2000, true },
 };
 
-#define STAGE_MULTI_USER	4
 #define STAGE_READY		5
 #define STAGE_HOLD_MS		1500	/* each stage stays visible at least this long */
 #define STAGE_IDLE_MS		60000	/* LED off this long after ready */
@@ -845,9 +845,8 @@ static unsigned long aiy_stage_delay(struct aiy_patterns *p)
 
 /*
  * Shows the queued stages in order and holds each STAGE_HOLD_MS, so that a
- * fast boot still shows every stage. The end of multi-user.target is the end
- * of the boot, so "ready" follows "multi-user" without a write. The LED goes
- * off STAGE_IDLE_MS after "ready".
+ * fast boot still shows every stage. The LED goes off STAGE_IDLE_MS after
+ * "ready".
  */
 static void aiy_stage_next(struct work_struct *work)
 {
@@ -866,8 +865,6 @@ static void aiy_stage_next(struct work_struct *work)
 		i = __ffs(p->stages_queued);
 		p->stages_queued &= ~BIT(i);
 		aiy_show_stage(p, i);
-		if (i == STAGE_MULTI_USER)
-			p->stages_queued |= BIT(STAGE_READY);
 		if (i == STAGE_READY && !p->chirped && aiy_have_beeper()) {
 			/* One short chirp per boot when the system is up. */
 			p->chirped = true;

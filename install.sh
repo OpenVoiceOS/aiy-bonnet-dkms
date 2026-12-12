@@ -47,11 +47,12 @@ rm -f /etc/systemd/system/*.target.wants/aiy-leds-stage@*.service \
 	/etc/systemd/system/aiy-leds-stage@.service \
 	/usr/local/sbin/aiy-leds-pattern /etc/modprobe.d/aiy-bonnet.conf
 
-install -m 644 systemd/aiy-stage@.service /etc/systemd/system/
+install -m 644 systemd/aiy-stage@.service systemd/aiy-stage-ready.service /etc/systemd/system/
 systemctl daemon-reload
 for stage in local-fs sysinit basic network-online multi-user; do
 	systemctl add-wants "$stage.target" "aiy-stage@$stage.service"
 done
+systemctl enable aiy-stage-ready.service
 
 missing=
 for f in $FIRMWARE; do

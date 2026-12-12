@@ -8,7 +8,8 @@ NAME=aiy-bonnet
 VER=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' driver/dkms.conf)
 CONFIG=/boot/firmware/config.txt
 
-rm -f /etc/systemd/system/*.target.wants/aiy-stage@*.service /etc/systemd/system/aiy-stage@.service \
+systemctl disable aiy-stage-ready.service || true
+rm -f /etc/systemd/system/*.target.wants/aiy-stage@*.service /etc/systemd/system/aiy-stage-ready.service /etc/systemd/system/aiy-stage@.service \
 	/etc/udev/rules.d/90-aiy.rules
 systemctl daemon-reload
 udevadm control --reload
