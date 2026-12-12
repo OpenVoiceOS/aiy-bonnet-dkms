@@ -90,6 +90,7 @@ These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
 | `midi_arpeggio_ms` | 10 to 200 | 30 | The time of each note in `arpeggio` mode |
 | `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
 | `midi_led` | 0, 1 | 0 | Light the button LED with the notes. See [MIDI LED](#midi-led) |
+| `midi_drums` | 0, 1 | 0 | Play channel 10 as drum effects. See [MIDI drums](#midi-drums) |
 | `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
 
 For a song with many tracks, use `midi_channel` to play only the melody track, or `midi_mode=highest` to play the top note of all tracks.
@@ -103,6 +104,22 @@ The LED shows notes only while the `pattern` is `off`. A running pattern or boot
 ```bash
 echo 1 | sudo tee /sys/module/aiy_patterns/parameters/midi_led
 ```
+
+### MIDI drums
+
+With `midi_drums=1`, a note on channel 10 starts a short effect that takes over the buzzer. When the effect ends, the melody note that sounded before resumes. Channel 10 does not play pitched notes. With `midi_drums=0`, channel 10 is silent, or plays pitched notes when `midi_channel` is 10.
+
+| Note | Effect |
+| :--- | :--- |
+| 35, 36 (kick) | Pitch drop from 160 Hz to 50 Hz in 50 ms |
+| 41, 43, 45, 47, 48, 50 (toms) | Pitch drop to 50 Hz in 50 ms, from 100 Hz (note 41) to 175 Hz (note 50) |
+| 38, 40 (snare) | Noise for 70 ms |
+| 42, 44 (closed hat) | High noise for 15 ms |
+| 46 (open hat) | High noise for 60 ms |
+| 49, 51, 52, 53, 55, 57, 59 (crash, ride) | High noise for 150 ms |
+| other notes | Noise tick of 8 ms |
+
+The pitch changes every 0.7 ms. Noise uses a 16-bit LFSR to pick each pitch. The buzzer has one tone and no volume control, so the velocity does not change the sound. With `midi_led=1`, each hit flashes the LED white, and the velocity sets the level.
 
 ### Timing
 

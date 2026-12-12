@@ -1022,6 +1022,12 @@ static bool midi_led;
 module_param(midi_led, bool, 0644);
 MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs");
 
+static bool midi_drums;
+module_param(midi_drums, bool, 0644);
+MODULE_PARM_DESC(midi_drums, "Play channel 10 as drum effects on the buzzer");
+
+#define DRUM_STEP_US	700	/* time between two pitch changes of a drum hit */
+
 struct aiy_midi {
 	struct aiy_patterns *p;
 	struct work_struct led_work;	/* the LED needs p->lock, a mutex */
@@ -1039,6 +1045,13 @@ struct aiy_midi {
 	int ndata;
 	bool sysex;
 	struct hrtimer arp_timer;
+	struct hrtimer drum_timer;
+	int drum_step;		/* steps played of the running hit */
+	int drum_steps;		/* length of the hit, 0 when none runs */
+	int drum_hz0, drum_hz1;	/* a pitch drop goes from hz0 to hz1; noise picks in hz0..hz1 */
+	bool drum_noise;
+	u8 drum_vel;
+	u16 lfsr;
 };
 
 /* 2^(k/12) for k = 0..12, in parts per million */
@@ -1092,7 +1105,9 @@ static void aiy_midi_light(struct aiy_midi *m)
 {
 	u32 rgb = 0;
 
-	if (midi_led && m->count) {
+	if (midi_led && m->drum_steps) {
+		rgb = aiy_scale(0xffffff, m->drum_vel * 2);
+	} else if (midi_led && m->count) {
 		int i = aiy_midi_pick(m);
 
 		rgb = aiy_scale(aiy_hue_rgb(m->note[i] % 12 * HUE_STEPS / 12), m->vel[i] * 2);
@@ -1132,7 +1147,7 @@ static void aiy_midi_update(struct aiy_midi *m)
 		i = aiy_midi_pick(m);
 		hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 	}
-	if (hz != m->tone && !aiy_send_tone(hz))
+	if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz))
 		m->tone = hz;
 	aiy_midi_light(m);
 	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
@@ -1154,7 +1169,7 @@ static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
 		int i = aiy_midi_pick(m);
 		int hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 
-		if (hz != m->tone && !aiy_send_tone(hz))
+		if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz))
 			m->tone = hz;
 	}
 	aiy_midi_light(m);
@@ -1162,6 +1177,78 @@ static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
 	if (!more)
 		return HRTIMER_NORESTART;
 	hrtimer_forward_now(t, ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)));
+	return HRTIMER_RESTART;
+}
+
+/*
+ * A drum hit takes over the buzzer, then the melody note resumes. Kicks and
+ * toms drop in pitch; snares and cymbals step through random pitches of a
+ * 16-bit LFSR, which sounds like noise.
+ */
+static void aiy_midi_drum_start(struct aiy_midi *m, int note, int vel)
+{
+	int ms = 8, hz0 = 200, hz1 = 2000;
+	bool noise = true;
+
+	switch (note) {
+	case 35: case 36:
+		ms = 50; hz0 = 160; hz1 = 50; noise = false; break;
+	case 41: case 43: case 45: case 47: case 48: case 50:
+		ms = 50; hz0 = 100 + (note - 41) * 15; hz1 = 50; noise = false; break;
+	case 38: case 40:
+		ms = 70; break;
+	case 42: case 44:
+		ms = 15; hz0 = 3000; hz1 = 6000; break;
+	case 46:
+		ms = 60; hz0 = 3000; hz1 = 6000; break;
+	case 49: case 51: case 52: case 53: case 55: case 57: case 59:
+		ms = 150; hz0 = 2000; hz1 = 6000; break;
+	}
+	m->drum_steps = ms * 1000 / DRUM_STEP_US;
+	m->drum_step = 0;
+	m->drum_hz0 = hz0;
+	m->drum_hz1 = hz1;
+	m->drum_noise = noise;
+	m->drum_vel = vel;
+	if (!hrtimer_active(&m->drum_timer))
+		hrtimer_start(&m->drum_timer, ns_to_ktime(DRUM_STEP_US * 1000), HRTIMER_MODE_REL);
+}
+
+/* Caller holds m->lock. Sends the pitch of the current step. */
+static void aiy_midi_drum_tone(struct aiy_midi *m)
+{
+	int hz;
+
+	if (m->drum_noise) {
+		u16 l = m->lfsr;
+
+		m->lfsr = l >> 1 | ((l ^ l >> 2 ^ l >> 3 ^ l >> 5) & 1) << 15;
+		hz = m->drum_hz0 + m->lfsr % (m->drum_hz1 - m->drum_hz0);
+	} else {
+		hz = m->drum_hz0 + (m->drum_hz1 - m->drum_hz0) * m->drum_step / m->drum_steps;
+	}
+	if (!aiy_send_tone(hz))
+		m->tone = hz;
+}
+
+static enum hrtimer_restart aiy_midi_drum_step(struct hrtimer *t)
+{
+	struct aiy_midi *m = container_of(t, struct aiy_midi, drum_timer);
+	unsigned long flags;
+	bool more;
+
+	spin_lock_irqsave(&m->lock, flags);
+	more = m->drum_steps && ++m->drum_step < m->drum_steps;
+	if (more) {
+		aiy_midi_drum_tone(m);
+	} else {
+		m->drum_steps = 0;
+		aiy_midi_update(m);
+	}
+	spin_unlock_irqrestore(&m->lock, flags);
+	if (!more)
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ns_to_ktime(DRUM_STEP_US * 1000));
 	return HRTIMER_RESTART;
 }
 
@@ -1183,6 +1270,7 @@ static void aiy_midi_note_off(struct aiy_midi *m, int ch, int note)
 static void aiy_midi_reset(struct aiy_midi *m)
 {
 	m->count = 0;
+	m->drum_steps = 0;
 	memset(m->bend, 0, sizeof(m->bend));
 	m->status = 0;
 	m->ndata = 0;
@@ -1194,6 +1282,13 @@ static void aiy_midi_message(struct aiy_midi *m)
 {
 	int ch = m->status & 0x0f, a = m->data[0], b = m->data[1];
 
+	if (midi_drums && ch == MIDI_DRUMS) {
+		if ((m->status & 0xf0) == 0x90 && b) {
+			aiy_midi_drum_start(m, a, b);
+			aiy_midi_drum_tone(m);
+		}
+		return;
+	}
 	if (midi_channel ? ch != midi_channel - 1 : ch == MIDI_DRUMS)
 		return;
 	switch (m->status & 0xf0) {
@@ -1301,6 +1396,7 @@ static void aiy_midi_free(struct snd_card *card)
 	struct aiy_midi *m = card->private_data;
 
 	hrtimer_cancel(&m->arp_timer);
+	hrtimer_cancel(&m->drum_timer);
 	m->led = 0;
 	cancel_work_sync(&m->led_work);
 	aiy_midi_led(&m->led_work);
@@ -1350,6 +1446,9 @@ static void aiy_midi_create(struct work_struct *work)
 	spin_lock_init(&m->lock);
 	hrtimer_init(&m->arp_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	m->arp_timer.function = aiy_midi_arp_step;
+	hrtimer_init(&m->drum_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	m->drum_timer.function = aiy_midi_drum_step;
+	m->lfsr = 0xace1;
 	card->private_free = aiy_midi_free;
 	strscpy(card->driver, "aiy-patterns", sizeof(card->driver));
 	strscpy(card->shortname, "AIY Buzzer", sizeof(card->shortname));
