@@ -24,9 +24,9 @@ With `midi=1`, the ALSA card `AIY Buzzer` has these mixer controls. Each control
 | `MIDI LED Mode` | Off, Note, Channel | `midi_led` | What the button LED shows. See [MIDI LED](#midi-led) |
 | `MIDI Note Mode` | highest, last, arpeggio | `midi_mode` | The note that sounds when notes overlap |
 | `MIDI Channel` | All, 1 to 16 | `midi_channel` | Play only this channel. All plays every channel except 10 |
-| `MIDI Arpeggio Step Playback Volume` | 10 to 200 | `midi_arpeggio_ms` | The time of each note in `arpeggio` mode, in ms |
+| `MIDI Arpeggio Step` | 10 to 200 | `midi_arpeggio_ms` | The time of each note in `arpeggio` mode, in ms |
 
-`alsamixer -c <card>` shows the volumes, the switches and the enumerated controls. A plain integer control without `Volume` or `Switch` in its name shows only in `amixer`, so the arpeggio step has `Playback Volume` in its name. Its value is a time in ms, not a level.
+`alsamixer -c <card>` shows the volumes, the switches and the enumerated controls. A plain integer control without `Volume` or `Switch` in its name shows only in `amixer`. The arpeggio step is such a control: its value is a time in ms, not a level.
 
 ```bash
 amixer -c AIYBuzzer sset 'Melody' 10

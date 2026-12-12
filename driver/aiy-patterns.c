@@ -69,6 +69,9 @@ MODULE_PARM_DESC(led_green, "Name of the green LED class device");
 static char *led_blue = "ktd202x:led3";
 module_param(led_blue, charp, 0444);
 MODULE_PARM_DESC(led_blue, "Name of the blue LED class device");
+static char *led_front = "ktd202x:led4";
+module_param(led_front, charp, 0444);
+MODULE_PARM_DESC(led_front, "Name of the single-colour front LED class device");
 
 enum aiy_pattern {
 	PAT_OFF, PAT_SOLID, PAT_PULSE, PAT_SPIN, PAT_RAINBOW,
@@ -110,6 +113,8 @@ struct aiy_patterns {
 	struct mutex lock;
 	struct led_classdev *rgb[3];
 	struct module *owner[3];	/* the driver modules of rgb[], held while bound */
+	bool single;		/* the front lane: rgb[0] only, shows the luminance */
+	struct aiy_patterns *front;	/* the front LED lane, NULL when absent; uses its own lock */
 	int last[3];		/* the value last written to each LED, -1 if unknown */
 	struct delayed_work pattern_work;
 	enum aiy_pattern pattern;
@@ -511,12 +516,23 @@ static const struct aiy_sound_desc sounds[] = {
 static_assert(ARRAY_SIZE(sounds) == SND_COUNT);
 
 /*
- * Called with p->lock held. Skips a channel that already has its value.
+ * Called with p->lock held. The front lane shows the luminance of the colour.
+ * Skips a channel that already has its value.
  * led_set_brightness() defers a blocking (I2C) LED to the LED core workqueue.
  */
 static void aiy_show(struct aiy_patterns *p, u32 rgb)
 {
 	rgb = aiy_scale(rgb, p->brightness);
+	if (p->single) {
+		/* integer Rec. 601 luma of the scaled colour */
+		u32 v = (77 * (rgb >> 16 & 0xff) + 151 * (rgb >> 8 & 0xff) + 28 * (rgb & 0xff)) >> 8;
+
+		if (v != p->last[0]) {
+			led_set_brightness(p->rgb[0], v);
+			p->last[0] = v;
+		}
+		return;
+	}
 	for (int c = 0; c < 3; c++) {
 		int v = (rgb >> (16 - 8 * c)) & 0xff;
 
@@ -608,18 +624,14 @@ static void aiy_sound_tick(struct work_struct *work)
 		schedule_delayed_work(&p->sound_work, msecs_to_jiffies(SOUND_TICK_MS));
 }
 
-static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_pattern_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%s\n", patterns[p->pattern].name);
 }
 
-static ssize_t pattern_store(struct device *dev, struct device_attribute *attr,
-			     const char *buf, size_t count)
+static ssize_t lane_pattern_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	int pat;
 	int ret;
 
@@ -719,18 +731,14 @@ static ssize_t pattern_color2_store(struct device *dev, struct device_attribute 
 	return aiy_store_color(dev, buf, count, true);
 }
 
-static ssize_t pattern_brightness_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_brightness_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%u\n", p->brightness);
 }
 
-static ssize_t pattern_brightness_store(struct device *dev, struct device_attribute *attr,
-					const char *buf, size_t count)
+static ssize_t lane_brightness_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	u32 brightness;
 	int ret;
 
@@ -745,18 +753,14 @@ static ssize_t pattern_brightness_store(struct device *dev, struct device_attrib
 	return ret ?: count;
 }
 
-static ssize_t pattern_value_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_value_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%u\n", p->value);
 }
 
-static ssize_t pattern_value_store(struct device *dev, struct device_attribute *attr,
-				   const char *buf, size_t count)
+static ssize_t lane_value_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	u32 value;
 	int ret;
 
@@ -771,18 +775,14 @@ static ssize_t pattern_value_store(struct device *dev, struct device_attribute *
 	return ret ?: count;
 }
 
-static ssize_t pattern_period_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_period_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%u\n", p->period_ms);
 }
 
-static ssize_t pattern_period_ms_store(struct device *dev, struct device_attribute *attr,
-				       const char *buf, size_t count)
+static ssize_t lane_period_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	u32 period;
 	int ret;
 
@@ -794,6 +794,29 @@ static ssize_t pattern_period_ms_store(struct device *dev, struct device_attribu
 	p->pattern_start = ktime_get();
 	return count;
 }
+
+/* The button LED lane is the driver data; the front lane hangs off it. */
+#define AIY_LANE_ATTR(_attr, _lane, _front) \
+static ssize_t _attr##_show(struct device *dev, struct device_attribute *attr, char *buf) \
+{ \
+	struct aiy_patterns *p = dev_get_drvdata(dev); \
+	return lane_##_lane##_show(_front ? p->front : p, buf); \
+} \
+static ssize_t _attr##_store(struct device *dev, struct device_attribute *attr, \
+			     const char *buf, size_t count) \
+{ \
+	struct aiy_patterns *p = dev_get_drvdata(dev); \
+	return lane_##_lane##_store(_front ? p->front : p, buf, count); \
+}
+
+AIY_LANE_ATTR(pattern, pattern, false)
+AIY_LANE_ATTR(pattern_brightness, brightness, false)
+AIY_LANE_ATTR(pattern_value, value, false)
+AIY_LANE_ATTR(pattern_period_ms, period, false)
+AIY_LANE_ATTR(front_pattern, pattern, true)
+AIY_LANE_ATTR(front_brightness, brightness, true)
+AIY_LANE_ATTR(front_value, value, true)
+AIY_LANE_ATTR(front_period_ms, period, true)
 
 static ssize_t sound_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -985,6 +1008,10 @@ static DEVICE_ATTR_RW(pattern_period_ms);
 static DEVICE_ATTR_RW(sound);
 static DEVICE_ATTR_RO(sounds);
 static DEVICE_ATTR_RW(sound_period_ms);
+static DEVICE_ATTR_RW(front_pattern);
+static DEVICE_ATTR_RW(front_brightness);
+static DEVICE_ATTR_RW(front_value);
+static DEVICE_ATTR_RW(front_period_ms);
 
 static struct attribute *aiy_attrs[] = {
 	&dev_attr_pattern.attr,
@@ -1001,6 +1028,19 @@ static struct attribute *aiy_attrs[] = {
 	NULL
 };
 ATTRIBUTE_GROUPS(aiy);
+
+/* Added in probe only when the front LED exists. */
+static struct attribute *aiy_front_attrs[] = {
+	&dev_attr_front_pattern.attr,
+	&dev_attr_front_brightness.attr,
+	&dev_attr_front_value.attr,
+	&dev_attr_front_period_ms.attr,
+	NULL
+};
+
+static const struct attribute_group aiy_front_group = {
+	.attrs = aiy_front_attrs,
+};
 
 /* Finds an LED class device by name and holds its driver module. */
 static struct led_classdev *aiy_get_led(const char *name, struct module **owner)
@@ -1033,6 +1073,16 @@ static void aiy_put_leds(void *data)
 			module_put(p->owner[c]);
 }
 
+static void aiy_stop_front(struct aiy_patterns *f)
+{
+	scoped_guard(mutex, &f->lock)
+		f->pattern = PAT_OFF;
+	cancel_delayed_work_sync(&f->pattern_work);
+	guard(mutex)(&f->lock);
+	f->last[0] = -1;
+	aiy_show(f, 0);
+}
+
 static void aiy_stop(void *data)
 {
 	struct aiy_patterns *p = data;
@@ -1045,6 +1095,8 @@ static void aiy_stop(void *data)
 	cancel_delayed_work_sync(&p->stage_work);
 	cancel_delayed_work_sync(&p->pattern_work);
 	cancel_delayed_work_sync(&p->sound_work);
+	if (p->front)
+		aiy_stop_front(p->front);
 	guard(mutex)(&p->lock);
 	for (int c = 0; c < 3; c++)
 		p->last[c] = -1;
@@ -1672,7 +1724,7 @@ static const struct snd_kcontrol_new aiy_controls[] = {
 	AIY_CTL("MIDI LED Mode", 0, aiy_enum_info, aiy_enum_get, aiy_enum_put),
 	AIY_CTL("MIDI Note Mode", 1, aiy_enum_info, aiy_enum_get, aiy_enum_put),
 	AIY_CTL("MIDI Channel", 2, aiy_enum_info, aiy_enum_get, aiy_enum_put),
-	AIY_CTL("MIDI Arpeggio Step Playback Volume", 0, aiy_arp_info, aiy_arp_get, aiy_arp_put),
+	AIY_CTL("MIDI Arpeggio Step", 0, aiy_arp_info, aiy_arp_get, aiy_arp_put),
 };
 
 /*
@@ -1746,6 +1798,45 @@ static void aiy_midi_remove(void *data)
 	aiy_midi_destroy(p);
 }
 
+/* The front LED is optional: without it the driver runs as a button-LED driver. */
+static int aiy_probe_front(struct device *dev, struct aiy_patterns *p)
+{
+	struct aiy_patterns *f;
+	struct led_classdev *led;
+	struct module *owner;
+	int ret;
+
+	led = aiy_get_led(led_front, &owner);
+	if (!led) {
+		dev_info(dev, "front LED %s not found, front_* files absent\n", led_front);
+		return 0;
+	}
+	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
+	if (!f) {
+		module_put(owner);
+		return -ENOMEM;
+	}
+	mutex_init(&f->lock);
+	INIT_DELAYED_WORK(&f->pattern_work, aiy_pattern_frame);
+	f->single = true;
+	f->rgb[0] = led;
+	f->owner[0] = owner;
+	f->color = 0xffffff;
+	f->brightness = 255;
+	f->period_ms = PERIOD_DEFAULT_MS;
+	for (int c = 0; c < 3; c++)
+		f->last[c] = -1;
+	ret = devm_add_action_or_reset(dev, aiy_put_leds, f);
+	if (ret)
+		return ret;
+	ret = devm_device_add_group(dev, &aiy_front_group);
+	if (ret)
+		return ret;
+	p->front = f;
+	dev_info(dev, "front LED %s\n", led_front);
+	return 0;
+}
+
 static int aiy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1786,6 +1877,10 @@ static int aiy_probe(struct platform_device *pdev)
 		if (!p->rgb[c])
 			return dev_err_probe(dev, -EPROBE_DEFER, "LED %s not found\n", names[c]);
 	}
+
+	ret = aiy_probe_front(dev, p);
+	if (ret)
+		return ret;
 
 	/* Runs before aiy_put_leds at removal. */
 	ret = devm_add_action_or_reset(dev, aiy_stop, p);
