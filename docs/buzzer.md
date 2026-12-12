@@ -9,13 +9,27 @@ The `aiy-patterns` driver owns the PWM. It sets the period from the tone and the
 
 ## Volume
 
-The option `volume` (0 to 100, default 50) sets the loudness. The duty cycle is `volume / 2` percent, so 100 gives the maximum 50 % and 0 is silent. A lower value is quieter. The change applies to the next tone.
+The volume has two channels: the melody and the drums. Melody covers the MIDI notes and all other tones (sounds and boot chirp). Drums cover the MIDI drum effects. The duty cycle of a tone is `volume / 2` percent, so 100 gives the maximum 50 % and 0 is silent. A change applies from the next tone.
 
-The option `drum_volume` (0 to 100, default 50) sets the loudness of the MIDI drum effects as a percent of `volume`. The value 100 makes the drums as loud as the melody, and 50 makes them half as loud.
+With `midi=1`, the ALSA card `AIY Buzzer` has four mixer controls. `alsamixer -c <card>` shows them.
+
+| Control | Values | Effect |
+| :--- | :--- | :--- |
+| `Melody Playback Volume` | 0 to 100 | The volume of the melody |
+| `Melody Playback Switch` | on, off | Off mutes the melody |
+| `Drums Playback Volume` | 0 to 100 | The volume of the drums. It does not depend on the melody volume |
+| `Drums Playback Switch` | on, off | Off mutes the drums |
 
 ```bash
-echo 10 | sudo tee /sys/module/aiy_patterns/parameters/volume
-echo 'options aiy-patterns volume=10 drum_volume=40' | sudo tee -a /etc/modprobe.d/aiy-patterns-midi.conf
+amixer -c AIYBuzzer sset 'Melody' 10
+amixer -c AIYBuzzer sset 'Drums' 4
+sudo alsactl store AIYBuzzer      # keep the values over a reboot
+```
+
+The module options `volume` and `drum_volume` (0 to 100, default 50, set at load time only) give the initial values of the volume controls. The switches start on. `alsactl restore` at boot sets the stored values. Without `midi=1`, the options are the only volume setting.
+
+```bash
+echo 'options aiy-patterns volume=10 drum_volume=4' | sudo tee -a /etc/modprobe.d/aiy-patterns-midi.conf
 ```
 
 ## Sound files
@@ -76,7 +90,7 @@ The buzzer plays one note at a time. The driver does these steps:
 - Pitch bend: plus or minus 2 semitones.
 - Controllers 120 (all sound off) and 123 (all notes off) stop the notes. Controller 121 resets the pitch bend. The system reset byte `FF` resets all.
 - Channel 10 (drums) is ignored.
-- Velocity does not change the volume. The option `volume` sets it for all notes.
+- Velocity does not change the volume. The mixer controls set the volume for all notes.
 
 When the last program closes the port, the buzzer stops.
 
@@ -92,8 +106,8 @@ These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
 | `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
 | `midi_led` | `off`, `note`, `channel` | `off` | Light the button LED with the notes. See [MIDI LED](#midi-led) |
 | `midi_drums` | 0, 1 | 0 | Play channel 10 as drum effects. See [MIDI drums](#midi-drums) |
-| `volume` | 0 to 100 | 50 | The loudness of all tones. See [Volume](#volume) |
-| `drum_volume` | 0 to 100 | 50 | The loudness of the drum effects, in percent of `volume` |
+| `volume` | 0 to 100 | 50 | The initial melody volume. Set it at load time only. See [Volume](#volume) |
+| `drum_volume` | 0 to 100 | 50 | The initial drum volume. Set it at load time only |
 | `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
 
 For a song with many tracks, use `midi_channel` to play only the melody track, or `midi_mode=highest` to play the top note of all tracks.

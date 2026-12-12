@@ -32,6 +32,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+#include <sound/control.h>
 #include <sound/core.h>
 #include <sound/rawmidi.h>
 
@@ -143,13 +144,18 @@ struct aiy_patterns {
 static struct pwm_device *buzzer;
 static DEFINE_SPINLOCK(buzzer_lock);
 
+/* Initial values of the mixer controls. The mixer card has the live values. */
 static unsigned int volume = 50;
-module_param(volume, uint, 0644);
-MODULE_PARM_DESC(volume, "Buzzer volume, 0-100; 50 is a duty cycle of 25 %, 100 of 50 %");
+module_param(volume, uint, 0444);
+MODULE_PARM_DESC(volume, "Initial melody volume, 0-100; the duty cycle is volume/2 percent");
 
 static unsigned int drum_volume = 50;
-module_param(drum_volume, uint, 0644);
-MODULE_PARM_DESC(drum_volume, "Volume of the MIDI drum effects, 0-100, in percent of volume");
+module_param(drum_volume, uint, 0444);
+MODULE_PARM_DESC(drum_volume, "Initial volume of the MIDI drum effects, 0-100");
+
+/* Mixer state: index 0 melody and all non-MIDI tones, index 1 drums. */
+static int vol[2] = { 50, 50 };
+static bool on[2] = { true, true };
 
 /* The pwm-gpio chip is atomic, so the hrtimers of the MIDI synth can call this. */
 static int aiy_send_tone(int hz, bool drum)
@@ -163,9 +169,11 @@ static int aiy_send_tone(int hz, bool drum)
 		pwm_init_state(buzzer, &state);
 		state.enabled = hz > 0;
 		if (hz > 0) {
+			int ch = drum;
+
 			state.period = NSEC_PER_SEC / hz;
-			state.duty_cycle = div_u64((u64)state.period * min(volume, 100U) *
-						   (drum ? min(drum_volume, 100U) : 100), 20000);
+			state.duty_cycle = READ_ONCE(on[ch]) ?
+				div_u64((u64)state.period * READ_ONCE(vol[ch]), 200) : 0;
 		}
 		ret = pwm_apply_atomic(buzzer, &state);
 	}
@@ -1501,6 +1509,57 @@ static void aiy_midi_destroy(struct aiy_patterns *p)
 	p->midi_child = NULL;
 }
 
+static int aiy_vol_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
+{
+	i->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	i->count = 1;
+	i->value.integer.min = 0;
+	i->value.integer.max = 100;
+	return 0;
+}
+
+static int aiy_vol_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = READ_ONCE(vol[k->private_value]);
+	return 0;
+}
+
+static int aiy_vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	int val = clamp_val(v->value.integer.value[0], 0, 100);
+	bool changed = val != vol[k->private_value];
+
+	WRITE_ONCE(vol[k->private_value], val);
+	return changed;
+}
+
+static int aiy_sw_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = READ_ONCE(on[k->private_value]);
+	return 0;
+}
+
+static int aiy_sw_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	bool val = v->value.integer.value[0];
+	bool changed = val != on[k->private_value];
+
+	WRITE_ONCE(on[k->private_value], val);
+	return changed;
+}
+
+/* Changes apply from the next tone. */
+static const struct snd_kcontrol_new aiy_controls[] = {
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Melody Playback Volume", .private_value = 0,
+	  .info = aiy_vol_info, .get = aiy_vol_get, .put = aiy_vol_put },
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Melody Playback Switch", .private_value = 0,
+	  .info = snd_ctl_boolean_mono_info, .get = aiy_sw_get, .put = aiy_sw_put },
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Drums Playback Volume", .private_value = 1,
+	  .info = aiy_vol_info, .get = aiy_vol_get, .put = aiy_vol_put },
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "Drums Playback Switch", .private_value = 1,
+	  .info = snd_ctl_boolean_mono_info, .get = aiy_sw_get, .put = aiy_sw_put },
+};
+
 /*
  * Runs from a work item after probe returns, so that the ALSA registration
  * never runs under the device lock of this device. The card hangs on a child
@@ -1541,6 +1600,12 @@ static void aiy_midi_create(struct work_struct *work)
 	strscpy(card->shortname, "AIY Buzzer", sizeof(card->shortname));
 	strscpy(card->longname, "AIY Vision Bonnet buzzer MIDI synth", sizeof(card->longname));
 
+	strscpy(card->mixername, "AIY Buzzer", sizeof(card->mixername));
+	for (int i = 0; i < ARRAY_SIZE(aiy_controls); i++) {
+		ret = snd_ctl_add(card, snd_ctl_new1(&aiy_controls[i], NULL));
+		if (ret)
+			goto fail;
+	}
 	ret = snd_rawmidi_new(card, "AIY Buzzer", 0, 1, 0, &rmidi);
 	if (ret)
 		goto fail;
@@ -1593,6 +1658,8 @@ static int aiy_probe(struct platform_device *pdev)
 		p->last[c] = -1;
 	platform_set_drvdata(pdev, p);
 
+	vol[0] = min(volume, 100U);
+	vol[1] = min(drum_volume, 100U);
 	ret = aiy_buzzer_get(dev);
 	if (ret)
 		return ret;
