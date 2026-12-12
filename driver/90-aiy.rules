@@ -8,5 +8,5 @@ ACTION=="add", SUBSYSTEM=="pwm", \
 
 # The pattern attributes exist only after the driver binds, so match the bind event.
 ACTION=="bind", SUBSYSTEM=="platform", DRIVER=="aiy-patterns", \
-  RUN+="/bin/chgrp gpio %S%p/pattern %S%p/pattern_color %S%p/pattern_color2 %S%p/pattern_brightness %S%p/pattern_value %S%p/pattern_period_ms %S%p/sound %S%p/sound_period_ms %S%p/front_pattern %S%p/front_brightness %S%p/front_value %S%p/front_period_ms", \
-  RUN+="/bin/chmod g+w %S%p/pattern %S%p/pattern_color %S%p/pattern_color2 %S%p/pattern_brightness %S%p/pattern_value %S%p/pattern_period_ms %S%p/sound %S%p/sound_period_ms %S%p/front_pattern %S%p/front_brightness %S%p/front_value %S%p/front_period_ms"
+  RUN+="/bin/chgrp gpio %S%p/pattern %S%p/pattern_color %S%p/pattern_color2 %S%p/pattern_brightness %S%p/pattern_value %S%p/pattern_period_ms %S%p/sound %S%p/sound_period_ms %S%p/say %S%p/front_pattern %S%p/front_brightness %S%p/front_value %S%p/front_period_ms", \
+  RUN+="/bin/chmod g+w %S%p/pattern %S%p/pattern_color %S%p/pattern_color2 %S%p/pattern_brightness %S%p/pattern_value %S%p/pattern_period_ms %S%p/sound %S%p/sound_period_ms %S%p/say %S%p/front_pattern %S%p/front_brightness %S%p/front_value %S%p/front_period_ms"
