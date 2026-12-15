@@ -516,31 +516,33 @@ static const struct aiy_sound_desc sounds[] = {
 static_assert(ARRAY_SIZE(sounds) == SND_COUNT);
 
 /*
- * Called with p->lock held. The front lane shows the luminance of the colour.
- * Skips a channel that already has its value.
- * led_set_brightness() defers a blocking (I2C) LED to the LED core workqueue.
+ * Called with p->lock held, so the caller may sleep. The front lane shows the
+ * luminance of the colour. Skips a channel that already has its value. last[]
+ * holds only a value that the LED accepted: after a failed write the next frame
+ * sends the channel again.
  */
+static void aiy_led_write(struct aiy_patterns *p, int c, int v)
+{
+	if (v == p->last[c])
+		return;
+	if (led_set_brightness_sync(p->rgb[c], v)) {
+		/* The LED core stored v; restore it so aiy_taken_over() sees no foreign write. */
+		p->rgb[c]->brightness = p->last[c] < 0 ? 0 : p->last[c];
+		return;
+	}
+	p->last[c] = v;
+}
+
 static void aiy_show(struct aiy_patterns *p, u32 rgb)
 {
 	rgb = aiy_scale(rgb, p->brightness);
 	if (p->single) {
 		/* integer Rec. 601 luma of the scaled colour */
-		u32 v = (77 * (rgb >> 16 & 0xff) + 151 * (rgb >> 8 & 0xff) + 28 * (rgb & 0xff)) >> 8;
-
-		if (v != p->last[0]) {
-			led_set_brightness(p->rgb[0], v);
-			p->last[0] = v;
-		}
+		aiy_led_write(p, 0, (77 * (rgb >> 16 & 0xff) + 151 * (rgb >> 8 & 0xff) + 28 * (rgb & 0xff)) >> 8);
 		return;
 	}
-	for (int c = 0; c < 3; c++) {
-		int v = (rgb >> (16 - 8 * c)) & 0xff;
-
-		if (v == p->last[c])
-			continue;
-		led_set_brightness(p->rgb[c], v);
-		p->last[c] = v;
-	}
+	for (int c = 0; c < 3; c++)
+		aiy_led_write(p, c, (rgb >> (16 - 8 * c)) & 0xff);
 }
 
 /* A write to an LED file or a trigger changed an LED: the pattern lets go. */
