@@ -30,6 +30,8 @@ dkms install "$NAME/$VER"
 
 make -C driver dtbos
 for o in $OVERLAYS; do [ -s "overlays/$o.dtbo" ] || { echo "overlays/$o.dtbo not built" >&2; exit 1; }; done
+# A last line without a newline would join with the first appended line.
+[ -s "$CONFIG" ] && [ -n "$(tail -c1 "$CONFIG")" ] && echo >> "$CONFIG"
 for o in $OVERLAYS; do
 	install -m 644 "overlays/$o.dtbo" "/boot/firmware/overlays/$o.dtbo"
 	grep -qx "dtoverlay=$o" "$CONFIG" || echo "dtoverlay=$o" >> "$CONFIG"
@@ -45,7 +47,11 @@ for u in aiy-leds-boot aiy-leds-ready aiy-leds-shutdown; do
 done
 rm -f /etc/systemd/system/*.target.wants/aiy-leds-stage@*.service \
 	/etc/systemd/system/aiy-leds-stage@.service \
-	/usr/local/sbin/aiy-leds-pattern /etc/modprobe.d/aiy-bonnet.conf
+	/usr/local/sbin/aiy-leds-pattern
+if [ -e /etc/modprobe.d/aiy-bonnet.conf ]; then
+	echo "moving /etc/modprobe.d/aiy-bonnet.conf of an earlier version to aiy-bonnet.conf.bak"
+	mv -f /etc/modprobe.d/aiy-bonnet.conf /etc/modprobe.d/aiy-bonnet.conf.bak
+fi
 
 install -m 644 systemd/aiy-stage@.service systemd/aiy-stage-ready.service /etc/systemd/system/
 systemctl daemon-reload
