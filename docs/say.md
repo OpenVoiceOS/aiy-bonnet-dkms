@@ -6,7 +6,7 @@ The file `say` makes the buzzer chatter like a toy droid. It does not say real w
 echo "hello there?" > /sys/bus/platform/drivers/aiy-patterns/*/say
 ```
 
-The file is write-only. Members of the group `gpio` can write to it.
+The file has mode 0640. Members of the group `gpio` can read and write it, and other users cannot, because the last text can be private. The udev rule sets the group `gpio` and adds the group write bit.
 
 ## Input
 
@@ -60,4 +60,4 @@ With `midi_led` set to `note` or `channel`, the button LED flashes with the soun
 
 While a text plays, speech owns the buzzer. Tones of `sound` and MIDI notes do not reach the buzzer, and speech wins. When the text ends, the buzzer is silent. A sound that repeats resumes at its next tick. A MIDI note that is still held sounds again at the next note event.
 
-The speech has ended when the PWM of the buzzer is disabled. The driver has no file to read the state.
+The speech has ended when the PWM of the buzzer is disabled. A read of `say` returns the last text, not the state of the speech.

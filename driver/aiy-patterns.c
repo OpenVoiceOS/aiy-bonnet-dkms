@@ -1033,7 +1033,7 @@ static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
 	return count;
 }
 
-/* The last stage that showed on the LED, or "none". */
+/* The last stage that the driver processed, or "none". It may not have reached the LED. */
 static ssize_t stage_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct aiy_patterns *p = dev_get_drvdata(dev);
@@ -1383,7 +1383,7 @@ static void aiy_say_stop(struct aiy_say *s)
 }
 
 static DEVICE_ATTR_RW(pattern);
-static DEVICE_ATTR_RW(say);
+static DEVICE_ATTR(say, 0640, say_show, say_store);
 static DEVICE_ATTR_RW(stage);
 static DEVICE_ATTR_RO(frame);
 static DEVICE_ATTR_RO(patterns);
