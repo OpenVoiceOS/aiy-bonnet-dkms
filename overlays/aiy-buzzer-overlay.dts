@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// Passive buzzer of the AIY Vision Bonnet on GPIO22: software PWM (pwm-gpio)
+// drives pwm-beeper, an input device that plays EV_SND/SND_TONE.
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&gpio>;
+		__overlay__ {
+			aiy_buzzer_pins: aiy_buzzer_pins {
+				brcm,pins = <22>;
+				brcm,function = <1>;	/* output */
+				brcm,pull = <0>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			aiy_buzzer_pwm: aiy-buzzer-pwm {
+				compatible = "pwm-gpio";
+				pinctrl-names = "default";
+				pinctrl-0 = <&aiy_buzzer_pins>;
+				gpios = <&gpio 22 0>;
+				#pwm-cells = <3>;
+			};
+
+			aiy-buzzer {
+				compatible = "pwm-beeper";
+				pwms = <&aiy_buzzer_pwm 0 1000000 0>;
+			};
+		};
+	};
+};

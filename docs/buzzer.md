@@ -1,0 +1,111 @@
+# Buzzer
+
+The buzzer of the bonnet is passive and connects to Pi GPIO22. The overlay `aiy-buzzer` makes two devices:
+
+- `pwm-gpio` toggles GPIO22 from a kernel high-resolution timer (software PWM).
+- `pwm-beeper` uses that PWM and is an input device that plays `EV_SND` events.
+
+The `aiy-patterns` driver sends its tones to the first input device that can play `SND_TONE`.
+
+## Sound files
+
+The files are in the same directory as the pattern files: `D=$(dirname /sys/bus/platform/drivers/aiy-patterns/*/sound)`.
+
+| File | Access | Values | Default | Effect |
+| :--- | :--- | :--- | :--- | :--- |
+| `sounds` | read | names | — | The names of all sounds, separated by spaces |
+| `sound` | read, write | a name | `off` | The playing sound |
+| `sound_period_ms` | read, write | 300 to 20000 | 1000 | The length of one cycle of a repeating sound |
+
+A write to `sound` starts the sound from its beginning, also when it is the same sound. A one-shot sound sets `sound` back to `off` when it ends. When no buzzer is present, a write to `sound` gives the error `No such device`.
+
+## Sounds
+
+| Sound | Repeats | Tone |
+| :--- | :--- | :--- |
+| `off` | — | Silence |
+| `beep` | no | 2000 Hz for 150 ms |
+| `chirp` | no | A sweep from 1000 Hz to 3000 Hz in 160 ms |
+| `ok` | no | 1500 Hz for 80 ms, then 2000 Hz for 120 ms |
+| `error` | no | 440 Hz for 200 ms, then 330 Hz for 300 ms |
+| `pulse` | yes | A tone that glides from 600 Hz to 1500 Hz and back |
+| `heartbeat` | yes | 880 Hz and 660 Hz beeps at the times of the `heartbeat` light pattern |
+| `strobe` | yes | A 40 ms click at 3000 Hz per period |
+
+The sound engine changes the tone every 10 ms at most.
+
+## Example
+
+```bash
+D=$(dirname /sys/bus/platform/drivers/aiy-patterns/*/sound)
+echo ok > $D/sound
+echo 800 > $D/sound_period_ms
+echo heartbeat > $D/sound
+echo off > $D/sound
+```
+
+## Direct tones
+
+A program can also play a tone through the input device. Find it by name:
+
+```bash
+grep -l pwm-beeper /sys/class/input/input*/name
+```
+
+Write an `EV_SND` event with the code `SND_TONE` and the frequency in Hz as the value to its `/dev/input/eventN` file. The value 0 stops the tone. The tones of `aiy-patterns` and the tones of a program go to the same buzzer, so the last one wins.
+
+## MIDI synth
+
+With the module option `midi=1`, the `aiy-patterns` driver registers an ALSA card `AIY Buzzer` with one MIDI output port. The port plays notes on the buzzer. No daemon is necessary. The option is off by default. The driver registers the card after the probe, so a fault in the card does not stop the LED driver or the boot.
+
+```bash
+aplaymidi -l                     # find the port, for example 24:0
+aplaymidi -p 24:0 song.mid
+amidi -l                         # raw MIDI device, for example hw:1,0,0
+amidi -p hw:1,0,0 -S '90 45 64'  # note on A4
+amidi -p hw:1,0,0 -S '80 45 00'  # note off
+```
+
+`aplaymidi` uses the sequencer client of the module `snd-seq-midi`. Load it with `modprobe snd-seq-midi` when `aplaymidi -l` does not show the port.
+
+The buzzer plays one note at a time. The driver does these steps:
+
+- Note on and note off: the frequency is in equal temperament, with A4 (note 69) at 440 Hz.
+- Notes below 100 Hz go up by octaves, and notes above 6000 Hz go down by octaves. Thus a bass line stays audible.
+- Pitch bend: plus or minus 2 semitones.
+- Controllers 120 (all sound off) and 123 (all notes off) stop the notes. Controller 121 resets the pitch bend. The system reset byte `FF` resets all.
+- Channel 10 (drums) is ignored.
+- Velocity does not change the volume. `pwm-beeper` always uses a duty cycle of 50 %.
+
+When the last program closes the port, the buzzer stops.
+
+### Module options
+
+These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
+
+| Option | Values | Default | Effect |
+| :--- | :--- | :--- | :--- |
+| `midi` | 0, 1 | 0 | Register the MIDI card. Set it at load time only |
+| `midi_mode` | `highest`, `last`, `arpeggio` | `highest` | The note that sounds when notes overlap: the highest note, the last note, or each held note in turn |
+| `midi_arpeggio_ms` | 10 to 200 | 30 | The time of each note in `arpeggio` mode |
+| `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
+| `midi_led` | 0, 1 | 0 | Light the button LED with the notes. See [MIDI LED](#midi-led) |
+| `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
+
+For a song with many tracks, use `midi_channel` to play only the melody track, or `midi_mode=highest` to play the top note of all tracks.
+
+### MIDI LED
+
+With `midi_led=1`, the LED shows the note that sounds. The pitch class gives the hue: C is red, and the hue turns through the 12 notes of the octave. The velocity of the note gives the level. When no note is held, the LED is off. `pattern_brightness` scales the level.
+
+The LED shows notes only while the `pattern` is `off`. A running pattern or boot stage keeps the LED, and the notes do not change it. This keeps the boot stages and the ready state unchanged. When a note ends, the driver does not restore a pattern, because none ran. A write to an LED file in `/sys/class/leds` takes the LED from the driver until the next note.
+
+```bash
+echo 1 | sudo tee /sys/module/aiy_patterns/parameters/midi_led
+```
+
+### Timing
+
+A tone change reaches GPIO22 approximately 2 ms after the event (measured on a Pi Zero, with outliers to 12 ms). An arpeggio step of less than 10 ms does not sound as separate notes.
+
+The tones of the MIDI port, the sound patterns and other programs go to the same buzzer, so the last one wins.

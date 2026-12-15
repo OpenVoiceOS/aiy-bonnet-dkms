@@ -1,0 +1,1548 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+/*
+ * Patterns for the Google AIY Vision Bonnet: light patterns on the RGB LED of
+ * the arcade button and tone patterns on the buzzer.
+ *
+ * The button LED is three LED class devices of the KTD2026 (ktd202x:led1 red,
+ * led2 green, led3 blue). The driver finds them by name in the LED core list.
+ * The buzzer is the first input device that reports EV_SND/SND_TONE, normally
+ * pwm-beeper on pwm-gpio (GPIO22, see aiy-buzzer-overlay.dts). The driver
+ * sends tones to it through an input handle, so /dev/input stays usable.
+ *
+ * The driver also registers an ALSA card with one MIDI output port that plays
+ * notes on the buzzer (see the MIDI section below).
+ *
+ * The sysfs files and the pattern names are the same as in leds-sj201. The
+ * ring patterns of leds-sj201 show the closest effect that one LED can make.
+ */
+#include <linux/ctype.h>
+#include <linux/hrtimer.h>
+#include <linux/input.h>
+#include <linux/ktime.h>
+#include <linux/leds.h>
+#include <linux/math64.h>
+#include <linux/mod_devicetable.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
+#include <linux/random.h>
+#include <linux/rwsem.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/workqueue.h>
+#include <sound/core.h>
+#include <sound/rawmidi.h>
+
+/* Exported by the LED core (drivers/leds/leds.h), not in a public header. */
+extern struct rw_semaphore leds_list_lock;
+extern struct list_head leds_list;
+
+#define PATTERN_FRAME_MS	40
+#define SOUND_TICK_MS		10
+#define PERIOD_MIN_MS		300
+#define PERIOD_MAX_MS		20000
+#define PERIOD_DEFAULT_MS	3000
+#define SOUND_PERIOD_DEFAULT_MS	1000
+#define PULSE_MIN_LEVEL		8
+#define HUE_STEPS		1536	/* 6 segments of 256 */
+#define STROBE_FLASH_MS		70
+#define CANDLE_MIN		96
+#define TWINKLE_RISE		48
+#define TWINKLE_FALL		24
+#define TWINKLE_ODDS		40	/* an idle LED starts a twinkle with chance 1/40 per frame */
+
+static bool boot_animation = true;
+module_param(boot_animation, bool, 0444);
+MODULE_PARM_DESC(boot_animation, "Pulse the button LED from probe until userspace sets a pattern");
+static uint boot_color = 0x001040;
+module_param(boot_color, uint, 0444);
+MODULE_PARM_DESC(boot_color, "Default pattern colour, 0xRRGGBB");
+static char *led_red = "ktd202x:led1";
+module_param(led_red, charp, 0444);
+MODULE_PARM_DESC(led_red, "Name of the red LED class device");
+static char *led_green = "ktd202x:led2";
+module_param(led_green, charp, 0444);
+MODULE_PARM_DESC(led_green, "Name of the green LED class device");
+static char *led_blue = "ktd202x:led3";
+module_param(led_blue, charp, 0444);
+MODULE_PARM_DESC(led_blue, "Name of the blue LED class device");
+
+enum aiy_pattern {
+	PAT_OFF, PAT_SOLID, PAT_PULSE, PAT_SPIN, PAT_RAINBOW,
+	PAT_BREATHE, PAT_HEARTBEAT, PAT_STROBE, PAT_COMET, PAT_BOUNCE, PAT_CHASE,
+	PAT_DUAL_SPIN, PAT_WIPE, PAT_CANDLE, PAT_TWINKLE, PAT_RAINBOW_SPIN,
+	PAT_GRADIENT, PAT_ALTERNATE, PAT_LEVEL, PAT_PROGRESS,
+	PAT_COUNT
+};
+
+enum aiy_sound {
+	SND_OFF, SND_BEEP, SND_CHIRP, SND_OK, SND_ERROR,
+	SND_PULSE, SND_HEARTBEAT, SND_STROBE,
+	SND_COUNT
+};
+
+/* (1 - cos) / 2 rising from 0 to 255 */
+static const u8 breathe_lut[64] = {
+	0, 0, 1, 1, 3, 4, 6, 8, 10, 13, 16, 19, 22, 26, 30, 34,
+	38, 43, 48, 53, 58, 64, 69, 75, 81, 87, 93, 99, 105, 112, 118, 124,
+	131, 137, 143, 150, 156, 162, 168, 174, 180, 186, 191, 197, 202, 207, 212, 217,
+	221, 225, 229, 233, 236, 239, 242, 245, 247, 249, 251, 252, 254, 254, 255, 255,
+};
+
+struct aiy_patterns;
+
+struct aiy_pattern_desc {
+	const char *name;
+	u32 (*render)(struct aiy_patterns *p, u32 t, u32 period);	/* returns 0xRRGGBB */
+	bool animated;
+};
+
+struct aiy_sound_desc {
+	const char *name;
+	int (*tone)(u32 t, u32 period);	/* Hz, 0 for silence, < 0 when a one-shot ends */
+	bool repeat;
+};
+
+struct aiy_patterns {
+	struct mutex lock;
+	struct led_classdev *rgb[3];
+	struct module *owner[3];	/* the driver modules of rgb[], held while bound */
+	int last[3];		/* the value last written to each LED, -1 if unknown */
+	struct delayed_work pattern_work;
+	enum aiy_pattern pattern;
+	u32 color;		/* 0xRRGGBB */
+	u32 color2;		/* 0xRRGGBB */
+	u32 brightness;		/* 0..255, scales every pattern */
+	u32 value;		/* 0..100, read by level and progress */
+	u32 period_ms;
+	u8 aux;			/* candle and twinkle state */
+	bool rising;		/* twinkle is fading in */
+	ktime_t pattern_start;
+	struct delayed_work sound_work;
+	enum aiy_sound sound;
+	u32 sound_period_ms;
+	int tone;		/* the tone last sent, Hz */
+	bool sound_new;		/* the first tick sets sound_start */
+	ktime_t sound_start;
+	struct delayed_work stage_work;
+	unsigned long stages_queued;	/* bit i: stage i was written and waits */
+	int stage_shown;	/* index of the stage on the LED, -1 for none */
+	unsigned long stage_hold_end;	/* jiffies */
+	bool stage_idle_armed;
+	bool chirped;		/* the boot chirp played */
+	bool stopped;
+	struct device *dev;
+	struct work_struct midi_work;
+	struct platform_device *midi_child;
+	struct snd_card *midi_card;
+};
+
+/* The buzzer input handle; beeper_lock guards the pointer. */
+static struct input_handle *beeper;
+static DEFINE_SPINLOCK(beeper_lock);
+
+static int aiy_send_tone(int hz)
+{
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	spin_lock_irqsave(&beeper_lock, flags);
+	if (beeper) {
+		input_inject_event(beeper, EV_SND, SND_TONE, hz);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&beeper_lock, flags);
+	return ret;
+}
+
+static bool aiy_have_beeper(void)
+{
+	unsigned long flags;
+	bool ret;
+
+	spin_lock_irqsave(&beeper_lock, flags);
+	ret = beeper;
+	spin_unlock_irqrestore(&beeper_lock, flags);
+	return ret;
+}
+
+static u32 aiy_scale(u32 rgb, u32 level)
+{
+	return (((rgb >> 16) & 0xff) * level / 255) << 16 |
+	       (((rgb >> 8) & 0xff) * level / 255) << 8 |
+	       (rgb & 0xff) * level / 255;
+}
+
+/* Weight 0 gives a, 255 gives b. */
+static u32 aiy_blend(u32 a, u32 b, u32 w)
+{
+	u32 out = 0;
+
+	for (int shift = 16; shift >= 0; shift -= 8) {
+		u32 ca = (a >> shift) & 0xff;
+		u32 cb = (b >> shift) & 0xff;
+
+		out |= ((ca * (255 - w) + cb * w) / 255) << shift;
+	}
+	return out;
+}
+
+/* Full-value RGB at hue 0..HUE_STEPS-1 (S = 1). */
+static u32 aiy_hue_rgb(u32 hue)
+{
+	u32 f = hue % 256;
+
+	switch (hue / 256) {
+	case 0: return 0xff0000 | f << 8;
+	case 1: return (255 - f) << 16 | 0xff00;
+	case 2: return 0xff00 | f;
+	case 3: return (255 - f) << 8 | 0xff;
+	case 4: return f << 16 | 0xff;
+	default: return 0xff0000 | (255 - f);
+	}
+}
+
+/* Eased triangle over one period, 0..255. */
+static u32 aiy_ease(u32 t, u32 period)
+{
+	u32 half = period / 2;
+	u32 q = min(t < half ? t : period - t, half);
+
+	return div_u64((u64)q * q * 255, half * half);
+}
+
+/* Fast attack, linear decay; x and len in the same unit, 0..255. */
+static u32 aiy_beat(u32 x, u32 len)
+{
+	u32 rise = len / 6;
+
+	if (x >= len)
+		return 0;
+	return x < rise ? x * 255 / rise : (len - x) * 255 / (len - rise);
+}
+
+static u32 render_off(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return 0;
+}
+
+static u32 render_solid(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return p->color;
+}
+
+static u32 render_pulse(struct aiy_patterns *p, u32 t, u32 period)
+{
+	/* the LED never goes fully dark */
+	return aiy_scale(p->color, PULSE_MIN_LEVEL + aiy_ease(t, period) * (255 - PULSE_MIN_LEVEL) / 255);
+}
+
+/* A ring LED as the spinning head passes it: a flash, then a tail that fades. */
+static u32 render_spin(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return aiy_scale(p->color, aiy_beat(t * 768 / period, 256));
+}
+
+static u32 render_rainbow(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return aiy_hue_rgb(t * HUE_STEPS / period);
+}
+
+static u32 render_breathe(struct aiy_patterns *p, u32 t, u32 period)
+{
+	u32 idx = t * 128 / period;	/* 0..127: rise, then fall */
+
+	return aiy_scale(p->color, breathe_lut[idx < 64 ? idx : 127 - idx]);
+}
+
+static u32 render_heartbeat(struct aiy_patterns *p, u32 t, u32 period)
+{
+	u32 pm = t * 1000 / period;
+	u32 level = aiy_beat(pm, 150);
+
+	if (pm >= 200)
+		level = max(level, aiy_beat(pm - 200, 150) * 3 / 4);
+	return aiy_scale(p->color, level);
+}
+
+static u32 render_strobe(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return t < STROBE_FLASH_MS ? p->color : 0;
+}
+
+/* The comet tail is longer than the spin tail. */
+static u32 render_comet(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return aiy_scale(p->color, aiy_beat(t * 512 / period, 256));
+}
+
+static u32 render_bounce(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return aiy_scale(p->color, aiy_ease(t, period));
+}
+
+/* One LED in a chase of every third LED: four short flashes per period. */
+static u32 render_chase(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return t * 12 / period % 3 ? 0 : p->color;
+}
+
+static u32 render_dual_spin(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return render_spin(p, t * 2 % period, period);
+}
+
+/* Sweep from color2 to color, then back. */
+static u32 render_wipe(struct aiy_patterns *p, u32 t, u32 period)
+{
+	u32 q = t * 510 / period;	/* 0..509 */
+
+	return aiy_blend(p->color2, p->color, q < 255 ? q : 509 - q);
+}
+
+static u32 render_candle(struct aiy_patterns *p, u32 t, u32 period)
+{
+	int target = CANDLE_MIN + get_random_u32_below(256 - CANDLE_MIN);
+
+	/* move a quarter of the way to a random target each frame */
+	p->aux += (target - (int)p->aux) / 4;
+	return aiy_scale(p->color, p->aux);
+}
+
+static u32 render_twinkle(struct aiy_patterns *p, u32 t, u32 period)
+{
+	if (p->rising) {
+		p->aux = min(p->aux + TWINKLE_RISE, 255);
+		p->rising = p->aux < 255;
+	} else if (p->aux) {
+		p->aux -= min_t(u32, p->aux, TWINKLE_FALL);
+	} else if (!get_random_u32_below(TWINKLE_ODDS)) {
+		p->rising = true;
+	}
+	return aiy_blend(p->color2, p->color, p->aux);
+}
+
+/* The six hues of the rainbow arc, one after the other. */
+static u32 render_rainbow_spin(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return aiy_hue_rgb(t * 6 / period * (HUE_STEPS / 6));
+}
+
+static u32 render_gradient(struct aiy_patterns *p, u32 t, u32 period)
+{
+	u32 q = t * 256 / period;
+
+	return aiy_blend(p->color, p->color2, (q < 128 ? q : 255 - q) * 2);
+}
+
+static u32 render_alternate(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return t < period / 2 ? p->color : p->color2;
+}
+
+/* value 0 shows color2, value 100 shows color. */
+static u32 render_level(struct aiy_patterns *p, u32 t, u32 period)
+{
+	return aiy_blend(p->color2, p->color, p->value * 255 / 100);
+}
+
+/* The level, with a slow pulse toward color on top. */
+static u32 render_progress(struct aiy_patterns *p, u32 t, u32 period)
+{
+	u32 w = p->value * 255 / 100;
+
+	return aiy_blend(p->color2, p->color, w + (255 - w) * aiy_ease(t, period) / 510);
+}
+
+static const struct aiy_pattern_desc patterns[] = {
+	[PAT_OFF] = { "off", render_off, false },
+	[PAT_SOLID] = { "solid", render_solid, false },
+	[PAT_PULSE] = { "pulse", render_pulse, true },
+	[PAT_SPIN] = { "spin", render_spin, true },
+	[PAT_RAINBOW] = { "rainbow", render_rainbow, true },
+	[PAT_BREATHE] = { "breathe", render_breathe, true },
+	[PAT_HEARTBEAT] = { "heartbeat", render_heartbeat, true },
+	[PAT_STROBE] = { "strobe", render_strobe, true },
+	[PAT_COMET] = { "comet", render_comet, true },
+	[PAT_BOUNCE] = { "bounce", render_bounce, true },
+	[PAT_CHASE] = { "chase", render_chase, true },
+	[PAT_DUAL_SPIN] = { "dual-spin", render_dual_spin, true },
+	[PAT_WIPE] = { "wipe", render_wipe, true },
+	[PAT_CANDLE] = { "candle", render_candle, true },
+	[PAT_TWINKLE] = { "twinkle", render_twinkle, true },
+	[PAT_RAINBOW_SPIN] = { "rainbow-spin", render_rainbow_spin, true },
+	[PAT_GRADIENT] = { "gradient", render_gradient, true },
+	[PAT_ALTERNATE] = { "alternate", render_alternate, true },
+	[PAT_LEVEL] = { "level", render_level, false },
+	[PAT_PROGRESS] = { "progress", render_progress, true },
+};
+static_assert(ARRAY_SIZE(patterns) == PAT_COUNT);
+
+static int tone_off(u32 t, u32 period)
+{
+	return -1;
+}
+
+static int tone_beep(u32 t, u32 period)
+{
+	return t < 150 ? 2000 : -1;
+}
+
+/* A rising sweep, 1 kHz to 3 kHz. */
+static int tone_chirp(u32 t, u32 period)
+{
+	return t < 160 ? 1000 + t * 2000 / 160 : -1;
+}
+
+/* Two rising notes. */
+static int tone_ok(u32 t, u32 period)
+{
+	if (t < 80)
+		return 1500;
+	if (t < 120)
+		return 0;
+	return t < 240 ? 2000 : -1;
+}
+
+/* Two long falling notes. */
+static int tone_error(u32 t, u32 period)
+{
+	if (t < 200)
+		return 440;
+	if (t < 260)
+		return 0;
+	return t < 560 ? 330 : -1;
+}
+
+/* A tone that glides 600 Hz to 1500 Hz and back. */
+static int tone_pulse(u32 t, u32 period)
+{
+	return 600 + aiy_ease(t, period) * 900 / 255;
+}
+
+/* Two beeps at the times of the heartbeat light pattern. */
+static int tone_heartbeat(u32 t, u32 period)
+{
+	u32 pm = t * 1000 / period;
+
+	if (pm < 100)
+		return 880;
+	return pm >= 200 && pm < 300 ? 660 : 0;
+}
+
+static int tone_strobe(u32 t, u32 period)
+{
+	return t < 40 ? 3000 : 0;
+}
+
+static const struct aiy_sound_desc sounds[] = {
+	[SND_OFF] = { "off", tone_off, false },
+	[SND_BEEP] = { "beep", tone_beep, false },
+	[SND_CHIRP] = { "chirp", tone_chirp, false },
+	[SND_OK] = { "ok", tone_ok, false },
+	[SND_ERROR] = { "error", tone_error, false },
+	[SND_PULSE] = { "pulse", tone_pulse, true },
+	[SND_HEARTBEAT] = { "heartbeat", tone_heartbeat, true },
+	[SND_STROBE] = { "strobe", tone_strobe, true },
+};
+static_assert(ARRAY_SIZE(sounds) == SND_COUNT);
+
+/*
+ * Called with p->lock held, so the caller may sleep. Skips a channel that
+ * already has its value. last[] holds only a value that the LED accepted: after
+ * a failed write the next frame sends the channel again.
+ */
+static void aiy_show(struct aiy_patterns *p, u32 rgb)
+{
+	rgb = aiy_scale(rgb, p->brightness);
+	for (int c = 0; c < 3; c++) {
+		int v = (rgb >> (16 - 8 * c)) & 0xff;
+
+		if (v == p->last[c])
+			continue;
+		if (led_set_brightness_sync(p->rgb[c], v)) {
+			/* The LED core stored v; restore it so aiy_taken_over() sees no foreign write. */
+			p->rgb[c]->brightness = p->last[c] < 0 ? 0 : p->last[c];
+			continue;
+		}
+		p->last[c] = v;
+	}
+}
+
+/* A write to an LED file or a trigger changed an LED: the pattern lets go. */
+static bool aiy_taken_over(const struct aiy_patterns *p)
+{
+	for (int c = 0; c < 3; c++)
+		if (p->last[c] >= 0 && p->rgb[c]->brightness != p->last[c])
+			return true;
+	return false;
+}
+
+/* Draw the current frame of p->pattern. Called with p->lock held. */
+static void aiy_render(struct aiy_patterns *p)
+{
+	u32 period = p->period_ms;
+	u32 t;
+
+	div_u64_rem(ktime_ms_delta(ktime_get(), p->pattern_start), period, &t);
+
+	if (p->pattern != PAT_OFF && aiy_taken_over(p))
+		p->pattern = PAT_OFF;
+	else
+		aiy_show(p, patterns[p->pattern].render(p, t, period));
+}
+
+/* Called with p->lock held. A running work instance rechecks the pattern under the lock. */
+static int aiy_apply(struct aiy_patterns *p)
+{
+	if (patterns[p->pattern].animated) {
+		mod_delayed_work(system_wq, &p->pattern_work, 0);
+		return 0;
+	}
+	cancel_delayed_work(&p->pattern_work);
+	aiy_render(p);
+	return 0;
+}
+
+/* Redraw at once after a setting changed, keeping the phase. */
+static int aiy_refresh(struct aiy_patterns *p)
+{
+	return p->pattern == PAT_OFF ? 0 : aiy_apply(p);
+}
+
+static void aiy_pattern_frame(struct work_struct *work)
+{
+	struct aiy_patterns *p = container_of(to_delayed_work(work), struct aiy_patterns, pattern_work);
+
+	guard(mutex)(&p->lock);
+	if (!patterns[p->pattern].animated)
+		return;
+	aiy_render(p);
+	if (patterns[p->pattern].animated)
+		schedule_delayed_work(&p->pattern_work, msecs_to_jiffies(PATTERN_FRAME_MS));
+}
+
+static void aiy_sound_tick(struct work_struct *work)
+{
+	struct aiy_patterns *p = container_of(to_delayed_work(work), struct aiy_patterns, sound_work);
+	const struct aiy_sound_desc *s;
+	u32 t;
+	int hz;
+
+	guard(mutex)(&p->lock);
+	/* A late first tick under load must not skip a short sound. */
+	if (p->sound_new) {
+		p->sound_start = ktime_get();
+		p->sound_new = false;
+	}
+	s = &sounds[p->sound];
+	t = min_t(s64, ktime_ms_delta(ktime_get(), p->sound_start), U32_MAX);
+	if (s->repeat)
+		t %= p->sound_period_ms;
+	hz = s->tone(t, p->sound_period_ms);
+	if (hz < 0) {
+		p->sound = SND_OFF;
+		hz = 0;
+	}
+	if (hz != p->tone && !aiy_send_tone(hz))
+		p->tone = hz;
+	if (p->sound != SND_OFF)
+		schedule_delayed_work(&p->sound_work, msecs_to_jiffies(SOUND_TICK_MS));
+}
+
+static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%s\n", patterns[p->pattern].name);
+}
+
+static ssize_t pattern_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	int pat;
+	int ret;
+
+	for (pat = 0; pat < PAT_COUNT; pat++)
+		if (sysfs_streq(buf, patterns[pat].name))
+			break;
+	if (pat == PAT_COUNT)
+		return -EINVAL;
+	guard(mutex)(&p->lock);
+	if (pat != p->pattern) {
+		p->pattern = pat;
+		p->pattern_start = ktime_get();
+		p->aux = 0;
+		p->rising = false;
+	}
+	/* Take the LEDs back: write every channel on the next frame. */
+	for (int c = 0; c < 3; c++)
+		p->last[c] = -1;
+	ret = aiy_apply(p);
+	return ret ?: count;
+}
+
+static ssize_t patterns_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	int len = 0;
+
+	for (int i = 0; i < PAT_COUNT; i++)
+		len += sysfs_emit_at(buf, len, "%s%s", i ? " " : "", patterns[i].name);
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+static int aiy_parse_rgb(const char *buf, size_t count, u32 *rgb)
+{
+	char tmp[16];
+	char *s;
+
+	if (count >= sizeof(tmp))
+		return -EINVAL;
+	memcpy(tmp, buf, count);
+	tmp[count] = 0;
+	s = strim(tmp);
+	if (s[0] == '#')
+		s++;
+	else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+		s += 2;
+	if (strlen(s) != 6)
+		return -EINVAL;
+	for (int i = 0; i < 6; i++)
+		if (!isxdigit(s[i]))
+			return -EINVAL;
+	return kstrtou32(s, 16, rgb);
+}
+
+static ssize_t aiy_store_color(struct device *dev, const char *buf, size_t count, bool second)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	u32 color;
+	int ret;
+
+	ret = aiy_parse_rgb(buf, count, &color);
+	if (ret)
+		return ret;
+	guard(mutex)(&p->lock);
+	if (second)
+		p->color2 = color;
+	else
+		p->color = color;
+	ret = aiy_refresh(p);
+	return ret ?: count;
+}
+
+static ssize_t pattern_color_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%06x\n", p->color);
+}
+
+static ssize_t pattern_color_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	return aiy_store_color(dev, buf, count, false);
+}
+
+static ssize_t pattern_color2_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%06x\n", p->color2);
+}
+
+static ssize_t pattern_color2_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	return aiy_store_color(dev, buf, count, true);
+}
+
+static ssize_t pattern_brightness_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%u\n", p->brightness);
+}
+
+static ssize_t pattern_brightness_store(struct device *dev, struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	u32 brightness;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &brightness);
+	if (ret)
+		return ret;
+	if (brightness > 255)
+		return -EINVAL;
+	guard(mutex)(&p->lock);
+	p->brightness = brightness;
+	ret = aiy_refresh(p);
+	return ret ?: count;
+}
+
+static ssize_t pattern_value_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%u\n", p->value);
+}
+
+static ssize_t pattern_value_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	u32 value;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &value);
+	if (ret)
+		return ret;
+	if (value > 100)
+		return -EINVAL;
+	guard(mutex)(&p->lock);
+	p->value = value;
+	ret = aiy_refresh(p);
+	return ret ?: count;
+}
+
+static ssize_t pattern_period_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%u\n", p->period_ms);
+}
+
+static ssize_t pattern_period_ms_store(struct device *dev, struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	u32 period;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &period);
+	if (ret)
+		return ret;
+	guard(mutex)(&p->lock);
+	p->period_ms = clamp(period, PERIOD_MIN_MS, PERIOD_MAX_MS);
+	p->pattern_start = ktime_get();
+	return count;
+}
+
+static ssize_t sound_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%s\n", sounds[p->sound].name);
+}
+
+static ssize_t sound_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	int snd;
+
+	for (snd = 0; snd < SND_COUNT; snd++)
+		if (sysfs_streq(buf, sounds[snd].name))
+			break;
+	if (snd == SND_COUNT)
+		return -EINVAL;
+	if (!aiy_have_beeper())
+		return -ENODEV;
+	guard(mutex)(&p->lock);
+	/* A one-shot sound starts again on each write. */
+	p->sound = snd;
+	p->sound_new = true;
+	mod_delayed_work(system_wq, &p->sound_work, 0);
+	return count;
+}
+
+static ssize_t sounds_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	int len = 0;
+
+	for (int i = 0; i < SND_COUNT; i++)
+		len += sysfs_emit_at(buf, len, "%s%s", i ? " " : "", sounds[i].name);
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+static ssize_t sound_period_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%u\n", p->sound_period_ms);
+}
+
+static ssize_t sound_period_ms_store(struct device *dev, struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	u32 period;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &period);
+	if (ret)
+		return ret;
+	guard(mutex)(&p->lock);
+	p->sound_period_ms = clamp(period, PERIOD_MIN_MS, PERIOD_MAX_MS);
+	p->sound_start = ktime_get();
+	return count;
+}
+
+/*
+ * Boot and shutdown stages, written by aiy-stage@.service and
+ * aiy-stage-ready.service. A boot
+ * stage changes the LED only while it shows a boot pattern, so a late stage
+ * does not hide a state that userspace set. The stage index only grows.
+ */
+static const struct {
+	const char *name;
+	enum aiy_pattern pattern;
+	u32 color, color2, value, period_ms;
+	bool always;
+} stages[] = {
+	{ "local-fs", PAT_PROGRESS, 0x0040ff, 0x000008, 20, 1500 },
+	{ "sysinit", PAT_PROGRESS, 0x0040ff, 0x000008, 40, 1500 },
+	{ "basic", PAT_PROGRESS, 0x0040ff, 0x000008, 55, 1500 },
+	{ "network-online", PAT_PROGRESS, 0x00c0c0, 0x000008, 75, 1500 },
+	{ "multi-user", PAT_PROGRESS, 0x00c0c0, 0x000008, 90, 1500 },
+	{ "ready", PAT_PROGRESS, 0x00c000, 0x000008, 100, 1500 },
+	{ "shutdown", PAT_WIPE, 0xffa000, 0x000000, 0, 2000, true },
+};
+
+#define STAGE_READY		5
+#define STAGE_HOLD_MS		1500	/* each stage stays visible at least this long */
+#define STAGE_IDLE_MS		60000	/* LED off this long after ready */
+
+/* Caller holds p->lock. */
+static void aiy_show_stage(struct aiy_patterns *p, int i)
+{
+	p->stage_shown = i;
+	if (!stages[i].always && p->pattern != PAT_PULSE &&
+	    p->pattern != PAT_BREATHE && p->pattern != PAT_PROGRESS)
+		return;
+	if (p->pattern != stages[i].pattern) {
+		p->pattern = stages[i].pattern;
+		p->pattern_start = ktime_get();
+	}
+	p->color = stages[i].color;
+	p->color2 = stages[i].color2;
+	p->value = stages[i].value;
+	p->period_ms = stages[i].period_ms;
+	aiy_apply(p);
+}
+
+static unsigned long aiy_stage_delay(struct aiy_patterns *p)
+{
+	return time_after(p->stage_hold_end, jiffies) ? p->stage_hold_end - jiffies : 0;
+}
+
+/*
+ * Shows the queued stages in order and holds each STAGE_HOLD_MS, so that a
+ * fast boot still shows every stage. The LED goes off STAGE_IDLE_MS after
+ * "ready".
+ */
+static void aiy_stage_next(struct work_struct *work)
+{
+	struct aiy_patterns *p = container_of(to_delayed_work(work), struct aiy_patterns,
+					      stage_work);
+	int i;
+
+	guard(mutex)(&p->lock);
+	if (p->stopped)
+		return;
+	if (p->stages_queued) {
+		if (aiy_stage_delay(p)) {
+			schedule_delayed_work(&p->stage_work, aiy_stage_delay(p));
+			return;
+		}
+		i = __ffs(p->stages_queued);
+		p->stages_queued &= ~BIT(i);
+		aiy_show_stage(p, i);
+		if (i == STAGE_READY && !p->chirped && aiy_have_beeper()) {
+			/* One short chirp per boot when the system is up. */
+			p->chirped = true;
+			p->sound = SND_CHIRP;
+			p->sound_new = true;
+			mod_delayed_work(system_wq, &p->sound_work, 0);
+		}
+		p->stage_hold_end = jiffies + msecs_to_jiffies(STAGE_HOLD_MS);
+		schedule_delayed_work(&p->stage_work, msecs_to_jiffies(STAGE_HOLD_MS));
+	} else if (p->stage_shown == STAGE_READY && !p->stage_idle_armed) {
+		p->stage_idle_armed = true;
+		schedule_delayed_work(&p->stage_work, msecs_to_jiffies(STAGE_IDLE_MS));
+	} else if (p->stage_shown == STAGE_READY && p->pattern == PAT_PROGRESS) {
+		p->pattern = PAT_OFF;
+		aiy_apply(p);
+	}
+}
+
+static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(stages); i++)
+		if (sysfs_streq(buf, stages[i].name))
+			break;
+	if (i == ARRAY_SIZE(stages))
+		return -EINVAL;
+
+	guard(mutex)(&p->lock);
+	if (stages[i].always) {
+		/* Shutdown shows at once and ends the queue. */
+		p->stages_queued = 0;
+		cancel_delayed_work(&p->stage_work);
+		aiy_show_stage(p, i);
+		return count;
+	}
+	/* Stages only move forward. */
+	if (i > p->stage_shown) {
+		p->stages_queued |= BIT(i);
+		p->stage_idle_armed = false;
+		mod_delayed_work(system_wq, &p->stage_work, aiy_stage_delay(p));
+	}
+	return count;
+}
+
+static DEVICE_ATTR_RW(pattern);
+static DEVICE_ATTR_WO(stage);
+static DEVICE_ATTR_RO(patterns);
+static DEVICE_ATTR_RW(pattern_color);
+static DEVICE_ATTR_RW(pattern_color2);
+static DEVICE_ATTR_RW(pattern_brightness);
+static DEVICE_ATTR_RW(pattern_value);
+static DEVICE_ATTR_RW(pattern_period_ms);
+static DEVICE_ATTR_RW(sound);
+static DEVICE_ATTR_RO(sounds);
+static DEVICE_ATTR_RW(sound_period_ms);
+
+static struct attribute *aiy_attrs[] = {
+	&dev_attr_pattern.attr,
+	&dev_attr_stage.attr,
+	&dev_attr_patterns.attr,
+	&dev_attr_pattern_color.attr,
+	&dev_attr_pattern_color2.attr,
+	&dev_attr_pattern_brightness.attr,
+	&dev_attr_pattern_value.attr,
+	&dev_attr_pattern_period_ms.attr,
+	&dev_attr_sound.attr,
+	&dev_attr_sounds.attr,
+	&dev_attr_sound_period_ms.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(aiy);
+
+/* Finds an LED class device by name and holds its driver module. */
+static struct led_classdev *aiy_get_led(const char *name, struct module **owner)
+{
+	struct led_classdev *cdev, *found = NULL;
+
+	down_read(&leds_list_lock);
+	list_for_each_entry(cdev, &leds_list, node) {
+		struct device *parent = cdev->dev->parent;
+
+		/* cdev->name is NULL for an LED registered with init_data; the device name is always set. */
+		if (strcmp(dev_name(cdev->dev), name))
+			continue;
+		if (parent && parent->driver && try_module_get(parent->driver->owner)) {
+			*owner = parent->driver->owner;
+			found = cdev;
+		}
+		break;
+	}
+	up_read(&leds_list_lock);
+	return found;
+}
+
+static void aiy_put_leds(void *data)
+{
+	struct aiy_patterns *p = data;
+
+	for (int c = 0; c < 3; c++)
+		if (p->rgb[c])
+			module_put(p->owner[c]);
+}
+
+static void aiy_stop(void *data)
+{
+	struct aiy_patterns *p = data;
+
+	scoped_guard(mutex, &p->lock) {
+		p->stopped = true;
+		p->pattern = PAT_OFF;
+		p->sound = SND_OFF;
+	}
+	cancel_delayed_work_sync(&p->stage_work);
+	cancel_delayed_work_sync(&p->pattern_work);
+	cancel_delayed_work_sync(&p->sound_work);
+	guard(mutex)(&p->lock);
+	for (int c = 0; c < 3; c++)
+		p->last[c] = -1;
+	aiy_show(p, 0);
+	aiy_send_tone(0);
+	p->tone = 0;
+}
+
+/*
+ * MIDI synth on the buzzer: an ALSA card with one rawmidi output port. The
+ * buzzer plays one note at a time; midi_mode picks it from the held notes.
+ * Tone changes reach GPIO22 about 2 ms after the event, so arpeggio steps
+ * shorter than 10 ms do not sound as separate notes.
+ */
+#define MIDI_MAX_NOTES	16
+#define MIDI_DRUMS	9	/* channel 10 */
+#define MIDI_MIN_HZ	100	/* notes below and above fold by octaves into the buzzer range */
+#define MIDI_MAX_HZ	6000
+
+static bool midi;
+module_param(midi, bool, 0444);
+MODULE_PARM_DESC(midi, "Register the MIDI synth card AIY Buzzer");
+static int midi_index = -2;	/* any free slot except 0, so the card is never the default */
+module_param(midi_index, int, 0444);
+MODULE_PARM_DESC(midi_index, "ALSA card index of the MIDI synth");
+static uint midi_channel;
+module_param(midi_channel, uint, 0644);
+MODULE_PARM_DESC(midi_channel, "Play only this MIDI channel, 1-16; 0 plays all channels but 10 (drums)");
+static char *midi_mode = "highest";
+module_param(midi_mode, charp, 0644);
+MODULE_PARM_DESC(midi_mode, "Note that sounds when notes overlap: highest, last or arpeggio");
+static uint midi_arpeggio_ms = 30;
+module_param(midi_arpeggio_ms, uint, 0644);
+MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
+
+static bool midi_led;
+module_param(midi_led, bool, 0644);
+MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs");
+
+struct aiy_midi {
+	struct aiy_patterns *p;
+	struct work_struct led_work;	/* the LED needs p->lock, a mutex */
+	u32 led;		/* 0xRRGGBB the LED shows, 0 for off; guarded by lock */
+	spinlock_t lock;
+	u8 note[MIDI_MAX_NOTES];	/* held notes, oldest first */
+	u8 note_ch[MIDI_MAX_NOTES];
+	u8 vel[MIDI_MAX_NOTES];
+	int count;
+	int bend[16];		/* -8192..8191 per channel */
+	int arp_step;
+	int tone;		/* Hz on the buzzer, 0 for silence */
+	u8 status;		/* running status */
+	u8 data[2];
+	int ndata;
+	bool sysex;
+	struct hrtimer arp_timer;
+};
+
+/* 2^(k/12) for k = 0..12, in parts per million */
+static const u32 semitone_ppm[13] = {
+	1000000, 1059463, 1122462, 1189207, 1259921, 1334840, 1414214,
+	1498307, 1587401, 1681793, 1781797, 1887749, 2000000,
+};
+
+/* Equal temperament, A4 (note 69) = 440 Hz; bend 8192 = +2 semitones. */
+static int aiy_midi_hz(int note, int bend)
+{
+	int cents = (note - 69) * 100 + bend * 200 / 8192;
+	int oct = cents >= 0 ? cents / 1200 : -((-cents + 1199) / 1200);
+	int rem = cents - oct * 1200;
+	int s = rem / 100, f = rem % 100;
+	u64 ppm = semitone_ppm[s] + (u64)(semitone_ppm[s + 1] - semitone_ppm[s]) * f / 100;
+	u64 mhz = div_u64(440000ULL * ppm, 1000000);	/* milli-Hz */
+	int hz;
+
+	mhz = oct >= 0 ? mhz << oct : mhz >> -oct;
+	hz = DIV_ROUND_CLOSEST_ULL(mhz, 1000);
+	while (hz && hz < MIDI_MIN_HZ)
+		hz *= 2;
+	while (hz > MIDI_MAX_HZ)
+		hz /= 2;
+	return hz;
+}
+
+static bool aiy_midi_arpeggio(void)
+{
+	return sysfs_streq(midi_mode, "arpeggio");
+}
+
+/* Caller holds m->lock. */
+static int aiy_midi_pick(struct aiy_midi *m)
+{
+	int best = m->count - 1;
+
+	if (sysfs_streq(midi_mode, "highest")) {
+		for (int i = 0; i < m->count; i++)
+			if (m->note[i] > m->note[best])
+				best = i;
+	} else if (aiy_midi_arpeggio()) {
+		best = m->arp_step % m->count;
+	}
+	return best;
+}
+
+/* Caller holds m->lock. The hue is the pitch class, the level is the velocity. */
+static void aiy_midi_light(struct aiy_midi *m)
+{
+	u32 rgb = 0;
+
+	if (midi_led && m->count) {
+		int i = aiy_midi_pick(m);
+
+		rgb = aiy_scale(aiy_hue_rgb(m->note[i] % 12 * HUE_STEPS / 12), m->vel[i] * 2);
+	}
+	if (rgb != m->led) {
+		m->led = rgb;
+		schedule_work(&m->led_work);
+	}
+}
+
+/*
+ * A running pattern or stage keeps the LED. A write to an LED file ends the
+ * light until the next note, like it ends a pattern.
+ */
+static void aiy_midi_led(struct work_struct *work)
+{
+	struct aiy_midi *m = container_of(work, struct aiy_midi, led_work);
+	struct aiy_patterns *p = m->p;
+	unsigned long flags;
+	u32 rgb;
+
+	spin_lock_irqsave(&m->lock, flags);
+	rgb = m->led;
+	spin_unlock_irqrestore(&m->lock, flags);
+
+	guard(mutex)(&p->lock);
+	if (p->pattern == PAT_OFF && !p->stopped)
+		aiy_show(p, rgb);
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_update(struct aiy_midi *m)
+{
+	int hz = 0, i;
+
+	if (m->count) {
+		i = aiy_midi_pick(m);
+		hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
+	}
+	if (hz != m->tone && !aiy_send_tone(hz))
+		m->tone = hz;
+	aiy_midi_light(m);
+	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
+		hrtimer_start(&m->arp_timer,
+			      ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)),
+			      HRTIMER_MODE_REL);
+}
+
+static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
+{
+	struct aiy_midi *m = container_of(t, struct aiy_midi, arp_timer);
+	unsigned long flags;
+	bool more;
+
+	spin_lock_irqsave(&m->lock, flags);
+	m->arp_step++;
+	more = aiy_midi_arpeggio() && m->count > 1;
+	if (m->count) {
+		int i = aiy_midi_pick(m);
+		int hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
+
+		if (hz != m->tone && !aiy_send_tone(hz))
+			m->tone = hz;
+	}
+	aiy_midi_light(m);
+	spin_unlock_irqrestore(&m->lock, flags);
+	if (!more)
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)));
+	return HRTIMER_RESTART;
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_note_off(struct aiy_midi *m, int ch, int note)
+{
+	for (int i = 0; i < m->count; i++) {
+		if (m->note[i] != note || m->note_ch[i] != ch)
+			continue;
+		memmove(&m->note[i], &m->note[i + 1], m->count - i - 1);
+		memmove(&m->note_ch[i], &m->note_ch[i + 1], m->count - i - 1);
+		memmove(&m->vel[i], &m->vel[i + 1], m->count - i - 1);
+		m->count--;
+		return;
+	}
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_reset(struct aiy_midi *m)
+{
+	m->count = 0;
+	memset(m->bend, 0, sizeof(m->bend));
+	m->status = 0;
+	m->ndata = 0;
+	m->sysex = false;
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_message(struct aiy_midi *m)
+{
+	int ch = m->status & 0x0f, a = m->data[0], b = m->data[1];
+
+	if (midi_channel ? ch != midi_channel - 1 : ch == MIDI_DRUMS)
+		return;
+	switch (m->status & 0xf0) {
+	case 0x90:
+		aiy_midi_note_off(m, ch, a);
+		if (!b)
+			break;
+		if (m->count == MIDI_MAX_NOTES)
+			aiy_midi_note_off(m, m->note_ch[0], m->note[0]);
+		m->note[m->count] = a;
+		m->note_ch[m->count] = ch;
+		m->vel[m->count] = b;
+		m->count++;
+		break;
+	case 0x80:
+		aiy_midi_note_off(m, ch, a);
+		break;
+	case 0xb0:
+		if (a == 120 || a == 123)	/* all sound off, all notes off */
+			m->count = 0;
+		else if (a == 121)		/* reset all controllers */
+			m->bend[ch] = 0;
+		break;
+	case 0xe0:
+		m->bend[ch] = (a | b << 7) - 8192;
+		break;
+	}
+}
+
+/* Caller holds m->lock. */
+static void aiy_midi_byte(struct aiy_midi *m, u8 c)
+{
+	if (c >= 0xf8) {		/* real time */
+		if (c == 0xff)
+			aiy_midi_reset(m);
+		return;
+	}
+	if (c == 0xf0) {
+		m->sysex = true;
+		return;
+	}
+	if (c & 0x80) {
+		m->sysex = false;
+		m->status = c < 0xf0 ? c : 0;	/* system common ends running status */
+		m->ndata = 0;
+		return;
+	}
+	if (m->sysex || !m->status)
+		return;
+	m->data[m->ndata++] = c;
+	switch (m->status & 0xf0) {
+	case 0xc0:
+	case 0xd0:
+		m->ndata = 0;		/* one data byte, no effect on the buzzer */
+		return;
+	}
+	if (m->ndata < 2)
+		return;
+	m->ndata = 0;
+	aiy_midi_message(m);
+}
+
+static int aiy_midi_open(struct snd_rawmidi_substream *s)
+{
+	return 0;
+}
+
+static int aiy_midi_close(struct snd_rawmidi_substream *s)
+{
+	struct aiy_midi *m = s->rmidi->card->private_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->lock, flags);
+	aiy_midi_reset(m);
+	aiy_midi_update(m);
+	spin_unlock_irqrestore(&m->lock, flags);
+	return 0;
+}
+
+static void aiy_midi_trigger(struct snd_rawmidi_substream *s, int up)
+{
+	struct aiy_midi *m = s->rmidi->card->private_data;
+	unsigned long flags;
+	u8 buf[32];
+	int n;
+
+	if (!up)
+		return;
+	spin_lock_irqsave(&m->lock, flags);
+	while ((n = snd_rawmidi_transmit(s, buf, sizeof(buf))) > 0)
+		for (int i = 0; i < n; i++)
+			aiy_midi_byte(m, buf[i]);
+	aiy_midi_update(m);
+	spin_unlock_irqrestore(&m->lock, flags);
+}
+
+static const struct snd_rawmidi_ops aiy_midi_ops = {
+	.open = aiy_midi_open,
+	.close = aiy_midi_close,
+	.trigger = aiy_midi_trigger,
+};
+
+static void aiy_midi_free(struct snd_card *card)
+{
+	struct aiy_midi *m = card->private_data;
+
+	hrtimer_cancel(&m->arp_timer);
+	m->led = 0;
+	cancel_work_sync(&m->led_work);
+	aiy_midi_led(&m->led_work);
+	aiy_send_tone(0);
+}
+
+/* Caller makes sure that aiy_midi_create does not run. */
+static void aiy_midi_destroy(struct aiy_patterns *p)
+{
+	if (p->midi_card)
+		snd_card_free(p->midi_card);
+	if (p->midi_child)
+		platform_device_unregister(p->midi_child);
+	p->midi_card = NULL;
+	p->midi_child = NULL;
+}
+
+/*
+ * Runs from a work item after probe returns, so that the ALSA registration
+ * never runs under the device lock of this device. The card hangs on a child
+ * device: on this device its directory "sound" would clash with the
+ * attribute "sound".
+ */
+static void aiy_midi_create(struct work_struct *work)
+{
+	struct aiy_patterns *p = container_of(work, struct aiy_patterns, midi_work);
+	struct snd_rawmidi *rmidi;
+	struct snd_card *card;
+	struct aiy_midi *m;
+	int ret;
+
+	p->midi_child = platform_device_register_data(p->dev, "aiy-buzzer-midi",
+						      PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(p->midi_child)) {
+		ret = PTR_ERR(p->midi_child);
+		p->midi_child = NULL;
+		goto fail;
+	}
+	ret = snd_card_new(&p->midi_child->dev, midi_index, "AIYBuzzer", THIS_MODULE,
+			   sizeof(*m), &card);
+	if (ret)
+		goto fail;
+	p->midi_card = card;
+	m = card->private_data;
+	m->p = p;
+	INIT_WORK(&m->led_work, aiy_midi_led);
+	spin_lock_init(&m->lock);
+	hrtimer_init(&m->arp_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	m->arp_timer.function = aiy_midi_arp_step;
+	card->private_free = aiy_midi_free;
+	strscpy(card->driver, "aiy-patterns", sizeof(card->driver));
+	strscpy(card->shortname, "AIY Buzzer", sizeof(card->shortname));
+	strscpy(card->longname, "AIY Vision Bonnet buzzer MIDI synth", sizeof(card->longname));
+
+	ret = snd_rawmidi_new(card, "AIY Buzzer", 0, 1, 0, &rmidi);
+	if (ret)
+		goto fail;
+	strscpy(rmidi->name, "AIY Buzzer", sizeof(rmidi->name));
+	rmidi->info_flags = SNDRV_RAWMIDI_INFO_OUTPUT;
+	snd_rawmidi_set_ops(rmidi, SNDRV_RAWMIDI_STREAM_OUTPUT, &aiy_midi_ops);
+	ret = snd_card_register(card);
+	if (ret)
+		goto fail;
+	dev_info(p->dev, "MIDI port AIY Buzzer on card %d\n", card->number);
+	return;
+fail:
+	/* The LED and the sounds work without the MIDI port. */
+	dev_warn(p->dev, "no MIDI port: %d\n", ret);
+	aiy_midi_destroy(p);
+}
+
+static void aiy_midi_remove(void *data)
+{
+	struct aiy_patterns *p = data;
+
+	cancel_work_sync(&p->midi_work);
+	aiy_midi_destroy(p);
+}
+
+static int aiy_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	const char *names[3] = { led_red, led_green, led_blue };
+	struct aiy_patterns *p;
+	int ret;
+
+	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	mutex_init(&p->lock);
+	INIT_DELAYED_WORK(&p->pattern_work, aiy_pattern_frame);
+	INIT_DELAYED_WORK(&p->sound_work, aiy_sound_tick);
+	INIT_DELAYED_WORK(&p->stage_work, aiy_stage_next);
+	INIT_WORK(&p->midi_work, aiy_midi_create);
+	p->dev = dev;
+	p->stage_shown = -1;
+	/* jiffies start 5 min before the wrap, so 0 is not a past time. */
+	p->stage_hold_end = jiffies;
+	p->color = boot_color & 0xffffff;
+	p->brightness = 255;
+	p->period_ms = PERIOD_DEFAULT_MS;
+	p->sound_period_ms = SOUND_PERIOD_DEFAULT_MS;
+	for (int c = 0; c < 3; c++)
+		p->last[c] = -1;
+	platform_set_drvdata(pdev, p);
+
+	ret = devm_add_action(dev, aiy_put_leds, p);
+	if (ret)
+		return ret;
+	for (int c = 0; c < 3; c++) {
+		p->rgb[c] = aiy_get_led(names[c], &p->owner[c]);
+		if (!p->rgb[c])
+			return dev_err_probe(dev, -EPROBE_DEFER, "LED %s not found\n", names[c]);
+	}
+
+	/* Runs before aiy_put_leds at removal. */
+	ret = devm_add_action_or_reset(dev, aiy_stop, p);
+	if (ret)
+		return ret;
+
+	if (boot_animation) {
+		guard(mutex)(&p->lock);
+		p->pattern = PAT_PULSE;
+		p->pattern_start = ktime_get();
+		aiy_apply(p);
+	}
+	if (midi) {
+		ret = devm_add_action_or_reset(dev, aiy_midi_remove, p);
+		if (ret)
+			return ret;
+		schedule_work(&p->midi_work);
+	}
+	dev_info(dev, "button LED %s %s %s, buzzer %s\n", names[0], names[1], names[2],
+		 aiy_have_beeper() ? "found" : "not found yet");
+	return 0;
+}
+
+/* At reboot and power-off the kernel calls no remove, so turn everything off here. */
+static void aiy_platform_shutdown(struct platform_device *pdev)
+{
+	aiy_stop(platform_get_drvdata(pdev));
+}
+
+static const struct of_device_id aiy_of_match[] = {
+	{ .compatible = "openvoiceos,aiy-patterns" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, aiy_of_match);
+
+static struct platform_driver aiy_driver = {
+	.probe = aiy_probe,
+	.shutdown = aiy_platform_shutdown,
+	.driver = {
+		.name = "aiy-patterns",
+		.of_match_table = aiy_of_match,
+		.dev_groups = aiy_groups,
+	},
+};
+
+static int aiy_beeper_connect(struct input_handler *handler, struct input_dev *dev,
+			      const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&beeper_lock, flags);
+	ret = beeper ? -EBUSY : 0;
+	spin_unlock_irqrestore(&beeper_lock, flags);
+	if (ret)
+		return ret;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "aiy-patterns";
+	ret = input_register_handle(handle);
+	if (ret) {
+		kfree(handle);
+		return ret;
+	}
+	spin_lock_irqsave(&beeper_lock, flags);
+	beeper = handle;
+	spin_unlock_irqrestore(&beeper_lock, flags);
+	return 0;
+}
+
+static void aiy_beeper_disconnect(struct input_handle *handle)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&beeper_lock, flags);
+	if (beeper == handle)
+		beeper = NULL;
+	spin_unlock_irqrestore(&beeper_lock, flags);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id aiy_beeper_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_SNDBIT,
+		.evbit = { BIT_MASK(EV_SND) },
+		.sndbit = { BIT_MASK(SND_TONE) },
+	},
+	{ }
+};
+
+static struct input_handler aiy_beeper_handler = {
+	.connect = aiy_beeper_connect,
+	.disconnect = aiy_beeper_disconnect,
+	.name = "aiy-patterns",
+	.id_table = aiy_beeper_ids,
+};
+
+static int __init aiy_init(void)
+{
+	int ret = input_register_handler(&aiy_beeper_handler);
+
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&aiy_driver);
+	if (ret)
+		input_unregister_handler(&aiy_beeper_handler);
+	return ret;
+}
+module_init(aiy_init);
+
+static void __exit aiy_exit(void)
+{
+	platform_driver_unregister(&aiy_driver);
+	input_unregister_handler(&aiy_beeper_handler);
+}
+module_exit(aiy_exit);
+
+MODULE_DESCRIPTION("Light and tone patterns for the Google AIY Vision Bonnet button LED and buzzer");
+MODULE_SOFTDEP("pre: leds-ktd202x");
+MODULE_LICENSE("Dual MIT/GPL");

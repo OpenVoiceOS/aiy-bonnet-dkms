@@ -1,0 +1,10 @@
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.dtbo
+Module.symvers
+modules.order
+.*.d
+.worktrees/

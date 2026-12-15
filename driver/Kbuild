@@ -1,0 +1,1 @@
+obj-m += aiy-io-i2c.o gpio-aiy-io.o pwm-aiy-io.o aiy-adc.o leds-ktd202x.o aiy-vision.o aiy-patterns.o
