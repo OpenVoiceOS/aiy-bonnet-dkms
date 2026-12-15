@@ -37,6 +37,23 @@ The driver clamps a period out of range to 300 or 20000. A brightness above 255,
 
 The sound files are on the [Buzzer](buzzer.md) page.
 
+## Front LED
+
+The front LED (`ktd202x:led4`, the privacy LED of the Vision Bonnet) has one colour. It runs the same patterns as the button LED, independently, with its own files:
+
+| File | Access | Values | Default | Effect |
+| :--- | :--- | :--- | :--- | :--- |
+| `front_pattern` | read, write | a name from `patterns` | `off` | The running pattern |
+| `front_period_ms` | read, write | 300 to 20000 | 3000 | The length of one animation cycle |
+| `front_brightness` | read, write | 0 to 255 | 255 | Scales the output of every pattern |
+| `front_value` | read, write | 0 to 100 | 0 | The percentage that `level` and `progress` show |
+
+The files follow the rules of the button files: a write to the brightness or the value changes a running pattern at once, and a write to `front_pattern` or `front_period_ms` restarts the animation. A write to the `brightness` of `ktd202x:led4` sets `front_pattern` to `off` on the next frame.
+
+The front LED has no colour files. The patterns run in white (`pattern_color` is `ffffff`, `pattern_color2` is `000000`). The LED shows the luminance of each frame, `(77 R + 151 G + 28 B) / 256`. A pattern of a changing hue, such as `rainbow`, shows as a changing brightness.
+
+The front LED is off after the driver loads. It never follows the button LED, and `stage` and the boot animation do not change it. The policy that decides which state lights the front LED belongs to the software that writes `front_pattern`. When the LED class device is absent, the driver logs one line, and the `front_*` files do not exist. The module option `led_front` sets the device name.
+
 ## LED files
 
 The three colours of the LED are also the Linux LEDs `ktd202x:led1` (red), `ktd202x:led2` (green) and `ktd202x:led3` (blue). A write to the `brightness` of one of them, or a trigger that changes it, stops the pattern on the next frame (`pattern` becomes `off`). The LED files and the patterns do not fight.
@@ -79,5 +96,6 @@ When `pattern_color2` is `000000`, `level` makes the brightness proportional to 
 | `boot_animation` | `0` | `1` starts `pulse` at probe |
 | `boot_color` | `0x0040ff` | The first value of `pattern_color` |
 | `led_red`, `led_green`, `led_blue` | `ktd202x:led1`, `led2`, `led3` | The names of the LED class devices |
+| `led_front` | `ktd202x:led4` | The name of the front LED class device |
 
 The driver updates the LED every 40 ms. Each update writes only the channels that changed, over I2C.

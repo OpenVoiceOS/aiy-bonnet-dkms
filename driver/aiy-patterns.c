@@ -5,9 +5,9 @@
  *
  * The button LED is three LED class devices of the KTD2026 (ktd202x:led1 red,
  * led2 green, led3 blue). The driver finds them by name in the LED core list.
- * The buzzer is the first input device that reports EV_SND/SND_TONE, normally
- * pwm-beeper on pwm-gpio (GPIO22, see aiy-buzzer-overlay.dts). The driver
- * sends tones to it through an input handle, so /dev/input stays usable.
+ * The buzzer is the PWM of the node "openvoiceos,aiy-buzzer" (pwm-gpio on
+ * GPIO22, see aiy-buzzer-overlay.dts). The driver sets the period and the duty
+ * of the PWM itself, so the module option "volume" can change the loudness.
  *
  * The driver also registers an ALSA card with one MIDI output port that plays
  * notes on the buzzer (see the MIDI section below).
@@ -17,20 +17,22 @@
  */
 #include <linux/ctype.h>
 #include <linux/hrtimer.h>
-#include <linux/input.h>
 #include <linux/ktime.h>
 #include <linux/leds.h>
 #include <linux/math64.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pwm.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+#include <sound/control.h>
 #include <sound/core.h>
 #include <sound/rawmidi.h>
 
@@ -67,6 +69,9 @@ MODULE_PARM_DESC(led_green, "Name of the green LED class device");
 static char *led_blue = "ktd202x:led3";
 module_param(led_blue, charp, 0444);
 MODULE_PARM_DESC(led_blue, "Name of the blue LED class device");
+static char *led_front = "ktd202x:led4";
+module_param(led_front, charp, 0444);
+MODULE_PARM_DESC(led_front, "Name of the single-colour front LED class device");
 
 enum aiy_pattern {
 	PAT_OFF, PAT_SOLID, PAT_PULSE, PAT_SPIN, PAT_RAINBOW,
@@ -108,6 +113,8 @@ struct aiy_patterns {
 	struct mutex lock;
 	struct led_classdev *rgb[3];
 	struct module *owner[3];	/* the driver modules of rgb[], held while bound */
+	bool single;		/* the front lane: rgb[0] only, shows the luminance */
+	struct aiy_patterns *front;	/* the front LED lane, NULL when absent; uses its own lock */
 	int last[3];		/* the value last written to each LED, -1 if unknown */
 	struct delayed_work pattern_work;
 	enum aiy_pattern pattern;
@@ -138,21 +145,44 @@ struct aiy_patterns {
 	struct snd_card *midi_card;
 };
 
-/* The buzzer input handle; beeper_lock guards the pointer. */
-static struct input_handle *beeper;
-static DEFINE_SPINLOCK(beeper_lock);
+/* The buzzer PWM; buzzer_lock guards the pointer and the PWM state. */
+static struct pwm_device *buzzer;
+static DEFINE_SPINLOCK(buzzer_lock);
 
-static int aiy_send_tone(int hz)
+/* Initial values of the mixer controls. The mixer card has the live values. */
+static unsigned int volume = 50;
+module_param(volume, uint, 0444);
+MODULE_PARM_DESC(volume, "Initial melody volume, 0-100; the duty cycle is volume/2 percent");
+
+static unsigned int drum_volume = 50;
+module_param(drum_volume, uint, 0444);
+MODULE_PARM_DESC(drum_volume, "Initial volume of the MIDI drum effects, 0-100");
+
+/* Mixer state: index 0 melody and all non-MIDI tones, index 1 drums. */
+static int vol[2] = { 50, 50 };
+static bool melody_on = true;
+
+/* The pwm-gpio chip is atomic, so the hrtimers of the MIDI synth can call this. */
+static int aiy_send_tone(int hz, bool drum)
 {
+	struct pwm_state state;
 	unsigned long flags;
 	int ret = -ENODEV;
 
-	spin_lock_irqsave(&beeper_lock, flags);
-	if (beeper) {
-		input_inject_event(beeper, EV_SND, SND_TONE, hz);
-		ret = 0;
+	spin_lock_irqsave(&buzzer_lock, flags);
+	if (buzzer) {
+		pwm_init_state(buzzer, &state);
+		state.enabled = hz > 0;
+		if (hz > 0) {
+			int ch = drum;
+
+			state.period = NSEC_PER_SEC / hz;
+			state.duty_cycle = (drum || READ_ONCE(melody_on)) ?
+				div_u64((u64)state.period * READ_ONCE(vol[ch]), 200) : 0;
+		}
+		ret = pwm_apply_atomic(buzzer, &state);
 	}
-	spin_unlock_irqrestore(&beeper_lock, flags);
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 	return ret;
 }
 
@@ -161,10 +191,47 @@ static bool aiy_have_beeper(void)
 	unsigned long flags;
 	bool ret;
 
-	spin_lock_irqsave(&beeper_lock, flags);
-	ret = beeper;
-	spin_unlock_irqrestore(&beeper_lock, flags);
+	spin_lock_irqsave(&buzzer_lock, flags);
+	ret = buzzer;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 	return ret;
+}
+
+static void aiy_buzzer_forget(void *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&buzzer_lock, flags);
+	buzzer = NULL;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+}
+
+/* Takes the PWM of the buzzer node. No node means no buzzer. */
+static int aiy_buzzer_get(struct device *dev)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "openvoiceos,aiy-buzzer");
+	struct pwm_device *pwm;
+	unsigned long flags;
+	int ret;
+
+	if (!np)
+		return 0;
+	pwm = devm_fwnode_pwm_get(dev, of_fwnode_handle(np), NULL);
+	of_node_put(np);
+	if (IS_ERR(pwm))
+		return dev_err_probe(dev, PTR_ERR(pwm), "buzzer PWM\n");
+	if (pwm_might_sleep(pwm)) {
+		dev_warn(dev, "buzzer PWM chip sleeps, no buzzer\n");
+		return 0;
+	}
+	/* Runs after aiy_stop at removal, and before the PWM is released. */
+	ret = devm_add_action_or_reset(dev, aiy_buzzer_forget, NULL);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&buzzer_lock, flags);
+	buzzer = pwm;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+	return 0;
 }
 
 static u32 aiy_scale(u32 rgb, u32 level)
@@ -449,25 +516,33 @@ static const struct aiy_sound_desc sounds[] = {
 static_assert(ARRAY_SIZE(sounds) == SND_COUNT);
 
 /*
- * Called with p->lock held, so the caller may sleep. Skips a channel that
- * already has its value. last[] holds only a value that the LED accepted: after
- * a failed write the next frame sends the channel again.
+ * Called with p->lock held, so the caller may sleep. The front lane shows the
+ * luminance of the colour. Skips a channel that already has its value. last[]
+ * holds only a value that the LED accepted: after a failed write the next frame
+ * sends the channel again.
  */
+static void aiy_led_write(struct aiy_patterns *p, int c, int v)
+{
+	if (v == p->last[c])
+		return;
+	if (led_set_brightness_sync(p->rgb[c], v)) {
+		/* The LED core stored v; restore it so aiy_taken_over() sees no foreign write. */
+		p->rgb[c]->brightness = p->last[c] < 0 ? 0 : p->last[c];
+		return;
+	}
+	p->last[c] = v;
+}
+
 static void aiy_show(struct aiy_patterns *p, u32 rgb)
 {
 	rgb = aiy_scale(rgb, p->brightness);
-	for (int c = 0; c < 3; c++) {
-		int v = (rgb >> (16 - 8 * c)) & 0xff;
-
-		if (v == p->last[c])
-			continue;
-		if (led_set_brightness_sync(p->rgb[c], v)) {
-			/* The LED core stored v; restore it so aiy_taken_over() sees no foreign write. */
-			p->rgb[c]->brightness = p->last[c] < 0 ? 0 : p->last[c];
-			continue;
-		}
-		p->last[c] = v;
+	if (p->single) {
+		/* integer Rec. 601 luma of the scaled colour */
+		aiy_led_write(p, 0, (77 * (rgb >> 16 & 0xff) + 151 * (rgb >> 8 & 0xff) + 28 * (rgb & 0xff)) >> 8);
+		return;
 	}
+	for (int c = 0; c < 3; c++)
+		aiy_led_write(p, c, (rgb >> (16 - 8 * c)) & 0xff);
 }
 
 /* A write to an LED file or a trigger changed an LED: the pattern lets go. */
@@ -545,24 +620,20 @@ static void aiy_sound_tick(struct work_struct *work)
 		p->sound = SND_OFF;
 		hz = 0;
 	}
-	if (hz != p->tone && !aiy_send_tone(hz))
+	if (hz != p->tone && !aiy_send_tone(hz, false))
 		p->tone = hz;
 	if (p->sound != SND_OFF)
 		schedule_delayed_work(&p->sound_work, msecs_to_jiffies(SOUND_TICK_MS));
 }
 
-static ssize_t pattern_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_pattern_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%s\n", patterns[p->pattern].name);
 }
 
-static ssize_t pattern_store(struct device *dev, struct device_attribute *attr,
-			     const char *buf, size_t count)
+static ssize_t lane_pattern_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	int pat;
 	int ret;
 
@@ -662,18 +733,14 @@ static ssize_t pattern_color2_store(struct device *dev, struct device_attribute 
 	return aiy_store_color(dev, buf, count, true);
 }
 
-static ssize_t pattern_brightness_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_brightness_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%u\n", p->brightness);
 }
 
-static ssize_t pattern_brightness_store(struct device *dev, struct device_attribute *attr,
-					const char *buf, size_t count)
+static ssize_t lane_brightness_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	u32 brightness;
 	int ret;
 
@@ -688,18 +755,14 @@ static ssize_t pattern_brightness_store(struct device *dev, struct device_attrib
 	return ret ?: count;
 }
 
-static ssize_t pattern_value_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_value_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%u\n", p->value);
 }
 
-static ssize_t pattern_value_store(struct device *dev, struct device_attribute *attr,
-				   const char *buf, size_t count)
+static ssize_t lane_value_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	u32 value;
 	int ret;
 
@@ -714,18 +777,14 @@ static ssize_t pattern_value_store(struct device *dev, struct device_attribute *
 	return ret ?: count;
 }
 
-static ssize_t pattern_period_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t lane_period_show(struct aiy_patterns *p, char *buf)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
-
 	guard(mutex)(&p->lock);
 	return sysfs_emit(buf, "%u\n", p->period_ms);
 }
 
-static ssize_t pattern_period_ms_store(struct device *dev, struct device_attribute *attr,
-				       const char *buf, size_t count)
+static ssize_t lane_period_store(struct aiy_patterns *p, const char *buf, size_t count)
 {
-	struct aiy_patterns *p = dev_get_drvdata(dev);
 	u32 period;
 	int ret;
 
@@ -737,6 +796,29 @@ static ssize_t pattern_period_ms_store(struct device *dev, struct device_attribu
 	p->pattern_start = ktime_get();
 	return count;
 }
+
+/* The button LED lane is the driver data; the front lane hangs off it. */
+#define AIY_LANE_ATTR(_attr, _lane, _front) \
+static ssize_t _attr##_show(struct device *dev, struct device_attribute *attr, char *buf) \
+{ \
+	struct aiy_patterns *p = dev_get_drvdata(dev); \
+	return lane_##_lane##_show(_front ? p->front : p, buf); \
+} \
+static ssize_t _attr##_store(struct device *dev, struct device_attribute *attr, \
+			     const char *buf, size_t count) \
+{ \
+	struct aiy_patterns *p = dev_get_drvdata(dev); \
+	return lane_##_lane##_store(_front ? p->front : p, buf, count); \
+}
+
+AIY_LANE_ATTR(pattern, pattern, false)
+AIY_LANE_ATTR(pattern_brightness, brightness, false)
+AIY_LANE_ATTR(pattern_value, value, false)
+AIY_LANE_ATTR(pattern_period_ms, period, false)
+AIY_LANE_ATTR(front_pattern, pattern, true)
+AIY_LANE_ATTR(front_brightness, brightness, true)
+AIY_LANE_ATTR(front_value, value, true)
+AIY_LANE_ATTR(front_period_ms, period, true)
 
 static ssize_t sound_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -928,6 +1010,10 @@ static DEVICE_ATTR_RW(pattern_period_ms);
 static DEVICE_ATTR_RW(sound);
 static DEVICE_ATTR_RO(sounds);
 static DEVICE_ATTR_RW(sound_period_ms);
+static DEVICE_ATTR_RW(front_pattern);
+static DEVICE_ATTR_RW(front_brightness);
+static DEVICE_ATTR_RW(front_value);
+static DEVICE_ATTR_RW(front_period_ms);
 
 static struct attribute *aiy_attrs[] = {
 	&dev_attr_pattern.attr,
@@ -944,6 +1030,19 @@ static struct attribute *aiy_attrs[] = {
 	NULL
 };
 ATTRIBUTE_GROUPS(aiy);
+
+/* Added in probe only when the front LED exists. */
+static struct attribute *aiy_front_attrs[] = {
+	&dev_attr_front_pattern.attr,
+	&dev_attr_front_brightness.attr,
+	&dev_attr_front_value.attr,
+	&dev_attr_front_period_ms.attr,
+	NULL
+};
+
+static const struct attribute_group aiy_front_group = {
+	.attrs = aiy_front_attrs,
+};
 
 /* Finds an LED class device by name and holds its driver module. */
 static struct led_classdev *aiy_get_led(const char *name, struct module **owner)
@@ -976,6 +1075,16 @@ static void aiy_put_leds(void *data)
 			module_put(p->owner[c]);
 }
 
+static void aiy_stop_front(struct aiy_patterns *f)
+{
+	scoped_guard(mutex, &f->lock)
+		f->pattern = PAT_OFF;
+	cancel_delayed_work_sync(&f->pattern_work);
+	guard(mutex)(&f->lock);
+	f->last[0] = -1;
+	aiy_show(f, 0);
+}
+
 static void aiy_stop(void *data)
 {
 	struct aiy_patterns *p = data;
@@ -988,11 +1097,13 @@ static void aiy_stop(void *data)
 	cancel_delayed_work_sync(&p->stage_work);
 	cancel_delayed_work_sync(&p->pattern_work);
 	cancel_delayed_work_sync(&p->sound_work);
+	if (p->front)
+		aiy_stop_front(p->front);
 	guard(mutex)(&p->lock);
 	for (int c = 0; c < 3; c++)
 		p->last[c] = -1;
 	aiy_show(p, 0);
-	aiy_send_tone(0);
+	aiy_send_tone(0, false);
 	p->tone = 0;
 }
 
@@ -1016,16 +1127,76 @@ MODULE_PARM_DESC(midi_index, "ALSA card index of the MIDI synth");
 static uint midi_channel;
 module_param(midi_channel, uint, 0644);
 MODULE_PARM_DESC(midi_channel, "Play only this MIDI channel, 1-16; 0 plays all channels but 10 (drums)");
-static char *midi_mode = "highest";
-module_param(midi_mode, charp, 0644);
-MODULE_PARM_DESC(midi_mode, "Note that sounds when notes overlap: highest, last or arpeggio");
 static uint midi_arpeggio_ms = 30;
 module_param(midi_arpeggio_ms, uint, 0644);
 MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
 
-static bool midi_led;
-module_param(midi_led, bool, 0644);
-MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs");
+enum { MIDI_LED_OFF, MIDI_LED_NOTE, MIDI_LED_CHANNEL };
+static const char * const midi_led_modes[] = { "off", "note", "channel" };
+static uint midi_led;
+
+enum { MIDI_MODE_HIGHEST, MIDI_MODE_LAST, MIDI_MODE_ARPEGGIO };
+static const char * const midi_note_modes[] = { "highest", "last", "arpeggio" };
+static uint midi_mode;
+
+static int midi_mode_set(const char *val, const struct kernel_param *kp)
+{
+	for (int i = 0; i < ARRAY_SIZE(midi_note_modes); i++) {
+		if (sysfs_streq(val, midi_note_modes[i])) {
+			WRITE_ONCE(midi_mode, i);
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static int midi_mode_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", midi_note_modes[READ_ONCE(midi_mode)]);
+}
+
+static const struct kernel_param_ops midi_mode_ops = {
+	.set = midi_mode_set,
+	.get = midi_mode_get,
+};
+module_param_cb(midi_mode, &midi_mode_ops, NULL, 0644);
+MODULE_PARM_DESC(midi_mode, "Note that sounds when notes overlap: highest, last or arpeggio");
+
+static int midi_led_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(midi_led_modes); i++) {
+		if (sysfs_streq(val, midi_led_modes[i])) {
+			WRITE_ONCE(midi_led, i);
+			return 0;
+		}
+	}
+	/* The values of the former boolean option: 0, 1, n, y. */
+	i = kstrtobool(val, &on);
+	if (!i)
+		WRITE_ONCE(midi_led, on ? MIDI_LED_NOTE : MIDI_LED_OFF);
+	return i;
+}
+
+static int midi_led_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", midi_led_modes[READ_ONCE(midi_led)]);
+}
+
+static const struct kernel_param_ops midi_led_ops = {
+	.set = midi_led_set,
+	.get = midi_led_get,
+};
+module_param_cb(midi_led, &midi_led_ops, NULL, 0644);
+MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs: off, note (hue of the pitch class) or channel (hue of the MIDI channel)");
+
+static bool midi_drums;
+module_param(midi_drums, bool, 0644);
+MODULE_PARM_DESC(midi_drums, "Play channel 10 as drum effects on the buzzer");
+
+#define DRUM_STEP_US	700	/* time between two pitch changes of a drum hit */
 
 struct aiy_midi {
 	struct aiy_patterns *p;
@@ -1044,6 +1215,13 @@ struct aiy_midi {
 	int ndata;
 	bool sysex;
 	struct hrtimer arp_timer;
+	struct hrtimer drum_timer;
+	int drum_step;		/* steps played of the running hit */
+	int drum_steps;		/* length of the hit, 0 when none runs */
+	int drum_hz0, drum_hz1;	/* a pitch drop goes from hz0 to hz1; noise picks in hz0..hz1 */
+	bool drum_noise;
+	u8 drum_vel;
+	u16 lfsr;
 };
 
 /* 2^(k/12) for k = 0..12, in parts per million */
@@ -1074,7 +1252,7 @@ static int aiy_midi_hz(int note, int bend)
 
 static bool aiy_midi_arpeggio(void)
 {
-	return sysfs_streq(midi_mode, "arpeggio");
+	return READ_ONCE(midi_mode) == MIDI_MODE_ARPEGGIO;
 }
 
 /* Caller holds m->lock. */
@@ -1082,7 +1260,7 @@ static int aiy_midi_pick(struct aiy_midi *m)
 {
 	int best = m->count - 1;
 
-	if (sysfs_streq(midi_mode, "highest")) {
+	if (READ_ONCE(midi_mode) == MIDI_MODE_HIGHEST) {
 		for (int i = 0; i < m->count; i++)
 			if (m->note[i] > m->note[best])
 				best = i;
@@ -1092,15 +1270,20 @@ static int aiy_midi_pick(struct aiy_midi *m)
 	return best;
 }
 
-/* Caller holds m->lock. The hue is the pitch class, the level is the velocity. */
+/* Caller holds m->lock. The hue is the pitch class or the channel, the level is the velocity. */
 static void aiy_midi_light(struct aiy_midi *m)
 {
+	int mode = READ_ONCE(midi_led);
 	u32 rgb = 0;
 
-	if (midi_led && m->count) {
+	if (mode && m->drum_steps) {
+		rgb = aiy_scale(0xffffff, m->drum_vel * 2);
+	} else if (mode && m->count) {
 		int i = aiy_midi_pick(m);
+		u32 hue = mode == MIDI_LED_NOTE ? m->note[i] % 12 * HUE_STEPS / 12 :
+					     m->note_ch[i] * HUE_STEPS / 16;
 
-		rgb = aiy_scale(aiy_hue_rgb(m->note[i] % 12 * HUE_STEPS / 12), m->vel[i] * 2);
+		rgb = aiy_scale(aiy_hue_rgb(hue), m->vel[i] * 2);
 	}
 	if (rgb != m->led) {
 		m->led = rgb;
@@ -1137,12 +1320,12 @@ static void aiy_midi_update(struct aiy_midi *m)
 		i = aiy_midi_pick(m);
 		hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 	}
-	if (hz != m->tone && !aiy_send_tone(hz))
+	if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false))
 		m->tone = hz;
 	aiy_midi_light(m);
 	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
 		hrtimer_start(&m->arp_timer,
-			      ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)),
+			      ms_to_ktime(clamp(READ_ONCE(midi_arpeggio_ms), 10U, 200U)),
 			      HRTIMER_MODE_REL);
 }
 
@@ -1159,14 +1342,86 @@ static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
 		int i = aiy_midi_pick(m);
 		int hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 
-		if (hz != m->tone && !aiy_send_tone(hz))
+		if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false))
 			m->tone = hz;
 	}
 	aiy_midi_light(m);
 	spin_unlock_irqrestore(&m->lock, flags);
 	if (!more)
 		return HRTIMER_NORESTART;
-	hrtimer_forward_now(t, ms_to_ktime(clamp(midi_arpeggio_ms, 10U, 200U)));
+	hrtimer_forward_now(t, ms_to_ktime(clamp(READ_ONCE(midi_arpeggio_ms), 10U, 200U)));
+	return HRTIMER_RESTART;
+}
+
+/*
+ * A drum hit takes over the buzzer, then the melody note resumes. Kicks and
+ * toms drop in pitch; snares and cymbals step through random pitches of a
+ * 16-bit LFSR, which sounds like noise.
+ */
+static void aiy_midi_drum_start(struct aiy_midi *m, int note, int vel)
+{
+	int ms = 8, hz0 = 200, hz1 = 2000;
+	bool noise = true;
+
+	switch (note) {
+	case 35: case 36:
+		ms = 50; hz0 = 160; hz1 = 50; noise = false; break;
+	case 41: case 43: case 45: case 47: case 48: case 50:
+		ms = 50; hz0 = 100 + (note - 41) * 15; hz1 = 50; noise = false; break;
+	case 38: case 40:
+		ms = 70; break;
+	case 42: case 44:
+		ms = 15; hz0 = 3000; hz1 = 6000; break;
+	case 46:
+		ms = 60; hz0 = 3000; hz1 = 6000; break;
+	case 49: case 51: case 52: case 53: case 55: case 57: case 59:
+		ms = 150; hz0 = 2000; hz1 = 6000; break;
+	}
+	m->drum_steps = ms * 1000 / DRUM_STEP_US;
+	m->drum_step = 0;
+	m->drum_hz0 = hz0;
+	m->drum_hz1 = hz1;
+	m->drum_noise = noise;
+	m->drum_vel = vel;
+	if (!hrtimer_active(&m->drum_timer))
+		hrtimer_start(&m->drum_timer, ns_to_ktime(DRUM_STEP_US * 1000), HRTIMER_MODE_REL);
+}
+
+/* Caller holds m->lock. Sends the pitch of the current step. */
+static void aiy_midi_drum_tone(struct aiy_midi *m)
+{
+	int hz;
+
+	if (m->drum_noise) {
+		u16 l = m->lfsr;
+
+		m->lfsr = l >> 1 | ((l ^ l >> 2 ^ l >> 3 ^ l >> 5) & 1) << 15;
+		hz = m->drum_hz0 + m->lfsr % (m->drum_hz1 - m->drum_hz0);
+	} else {
+		hz = m->drum_hz0 + (m->drum_hz1 - m->drum_hz0) * m->drum_step / m->drum_steps;
+	}
+	if (!aiy_send_tone(hz, true))
+		m->tone = hz;
+}
+
+static enum hrtimer_restart aiy_midi_drum_step(struct hrtimer *t)
+{
+	struct aiy_midi *m = container_of(t, struct aiy_midi, drum_timer);
+	unsigned long flags;
+	bool more;
+
+	spin_lock_irqsave(&m->lock, flags);
+	more = m->drum_steps && ++m->drum_step < m->drum_steps;
+	if (more) {
+		aiy_midi_drum_tone(m);
+	} else {
+		m->drum_steps = 0;
+		aiy_midi_update(m);
+	}
+	spin_unlock_irqrestore(&m->lock, flags);
+	if (!more)
+		return HRTIMER_NORESTART;
+	hrtimer_forward_now(t, ns_to_ktime(DRUM_STEP_US * 1000));
 	return HRTIMER_RESTART;
 }
 
@@ -1188,6 +1443,7 @@ static void aiy_midi_note_off(struct aiy_midi *m, int ch, int note)
 static void aiy_midi_reset(struct aiy_midi *m)
 {
 	m->count = 0;
+	m->drum_steps = 0;
 	memset(m->bend, 0, sizeof(m->bend));
 	m->status = 0;
 	m->ndata = 0;
@@ -1198,8 +1454,17 @@ static void aiy_midi_reset(struct aiy_midi *m)
 static void aiy_midi_message(struct aiy_midi *m)
 {
 	int ch = m->status & 0x0f, a = m->data[0], b = m->data[1];
+	uint chan;
 
-	if (midi_channel ? ch != midi_channel - 1 : ch == MIDI_DRUMS)
+	if (READ_ONCE(midi_drums) && ch == MIDI_DRUMS) {
+		if ((m->status & 0xf0) == 0x90 && b) {
+			aiy_midi_drum_start(m, a, b);
+			aiy_midi_drum_tone(m);
+		}
+		return;
+	}
+	chan = READ_ONCE(midi_channel);
+	if (chan ? ch != chan - 1 : ch == MIDI_DRUMS)
 		return;
 	switch (m->status & 0xf0) {
 	case 0x90:
@@ -1306,10 +1571,11 @@ static void aiy_midi_free(struct snd_card *card)
 	struct aiy_midi *m = card->private_data;
 
 	hrtimer_cancel(&m->arp_timer);
+	hrtimer_cancel(&m->drum_timer);
 	m->led = 0;
 	cancel_work_sync(&m->led_work);
 	aiy_midi_led(&m->led_work);
-	aiy_send_tone(0);
+	aiy_send_tone(0, false);
 }
 
 /* Caller makes sure that aiy_midi_create does not run. */
@@ -1322,6 +1588,146 @@ static void aiy_midi_destroy(struct aiy_patterns *p)
 	p->midi_card = NULL;
 	p->midi_child = NULL;
 }
+
+static int aiy_vol_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
+{
+	i->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	i->count = 1;
+	i->value.integer.min = 0;
+	i->value.integer.max = 100;
+	return 0;
+}
+
+static int aiy_vol_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = READ_ONCE(vol[k->private_value]);
+	return 0;
+}
+
+static int aiy_vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	int val = clamp_val(v->value.integer.value[0], 0, 100);
+	bool changed = val != vol[k->private_value];
+
+	WRITE_ONCE(vol[k->private_value], val);
+	return changed;
+}
+
+static int aiy_sw_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = READ_ONCE(melody_on);
+	return 0;
+}
+
+static int aiy_sw_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	bool val = v->value.integer.value[0];
+	bool changed = val != melody_on;
+
+	WRITE_ONCE(melody_on, val);
+	return changed;
+}
+
+/* The drums switch is the option midi_drums. */
+static int aiy_drums_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = READ_ONCE(midi_drums);
+	return 0;
+}
+
+static int aiy_drums_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	bool val = v->value.integer.value[0];
+	bool changed = val != midi_drums;
+
+	WRITE_ONCE(midi_drums, val);
+	return changed;
+}
+
+/* Arpeggio step in ms, the option midi_arpeggio_ms. */
+static int aiy_arp_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
+{
+	i->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	i->count = 1;
+	i->value.integer.min = 10;
+	i->value.integer.max = 200;
+	return 0;
+}
+
+static int aiy_arp_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	v->value.integer.value[0] = clamp(READ_ONCE(midi_arpeggio_ms), 10U, 200U);
+	return 0;
+}
+
+static int aiy_arp_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	uint val = clamp_val(v->value.integer.value[0], 10, 200);
+	bool changed = val != clamp(midi_arpeggio_ms, 10U, 200U);
+
+	WRITE_ONCE(midi_arpeggio_ms, val);
+	return changed;
+}
+
+/* Enumerated controls: each one is an option that holds an index. */
+static const char * const midi_channel_names[] = {
+	"All", "1", "2", "3", "4", "5", "6", "7", "8",
+	"9", "10", "11", "12", "13", "14", "15", "16",
+};
+
+static const struct aiy_enum {
+	const char * const *names;
+	unsigned int n;
+	uint *var;
+} aiy_enums[] = {
+	{ midi_led_modes, ARRAY_SIZE(midi_led_modes), &midi_led },
+	{ midi_note_modes, ARRAY_SIZE(midi_note_modes), &midi_mode },
+	{ midi_channel_names, ARRAY_SIZE(midi_channel_names), &midi_channel },
+};
+
+static int aiy_enum_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
+{
+	const struct aiy_enum *e = &aiy_enums[k->private_value];
+
+	return snd_ctl_enum_info(i, 1, e->n, e->names);
+}
+
+static int aiy_enum_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	const struct aiy_enum *e = &aiy_enums[k->private_value];
+
+	v->value.enumerated.item[0] = min(READ_ONCE(*e->var), e->n - 1);
+	return 0;
+}
+
+static int aiy_enum_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	const struct aiy_enum *e = &aiy_enums[k->private_value];
+	uint val = v->value.enumerated.item[0];
+
+	if (val >= e->n)
+		return -EINVAL;
+	if (val == *e->var)
+		return 0;
+	WRITE_ONCE(*e->var, val);
+	return 1;
+}
+
+#define AIY_CTL(_name, _pv, _info, _get, _put) \
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = _name, .private_value = _pv, \
+	  .info = _info, .get = _get, .put = _put }
+
+/* Changes apply from the next tone or MIDI message. */
+static const struct snd_kcontrol_new aiy_controls[] = {
+	AIY_CTL("Melody Playback Volume", 0, aiy_vol_info, aiy_vol_get, aiy_vol_put),
+	AIY_CTL("Melody Playback Switch", 0, snd_ctl_boolean_mono_info, aiy_sw_get, aiy_sw_put),
+	AIY_CTL("Drums Playback Volume", 1, aiy_vol_info, aiy_vol_get, aiy_vol_put),
+	AIY_CTL("Drums Playback Switch", 0, snd_ctl_boolean_mono_info, aiy_drums_get, aiy_drums_put),
+	AIY_CTL("MIDI LED Mode", 0, aiy_enum_info, aiy_enum_get, aiy_enum_put),
+	AIY_CTL("MIDI Note Mode", 1, aiy_enum_info, aiy_enum_get, aiy_enum_put),
+	AIY_CTL("MIDI Channel", 2, aiy_enum_info, aiy_enum_get, aiy_enum_put),
+	AIY_CTL("MIDI Arpeggio Step", 0, aiy_arp_info, aiy_arp_get, aiy_arp_put),
+};
 
 /*
  * Runs from a work item after probe returns, so that the ALSA registration
@@ -1355,11 +1761,20 @@ static void aiy_midi_create(struct work_struct *work)
 	spin_lock_init(&m->lock);
 	hrtimer_init(&m->arp_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	m->arp_timer.function = aiy_midi_arp_step;
+	hrtimer_init(&m->drum_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	m->drum_timer.function = aiy_midi_drum_step;
+	m->lfsr = 0xace1;
 	card->private_free = aiy_midi_free;
 	strscpy(card->driver, "aiy-patterns", sizeof(card->driver));
 	strscpy(card->shortname, "AIY Buzzer", sizeof(card->shortname));
 	strscpy(card->longname, "AIY Vision Bonnet buzzer MIDI synth", sizeof(card->longname));
 
+	strscpy(card->mixername, "AIY Buzzer", sizeof(card->mixername));
+	for (int i = 0; i < ARRAY_SIZE(aiy_controls); i++) {
+		ret = snd_ctl_add(card, snd_ctl_new1(&aiy_controls[i], NULL));
+		if (ret)
+			goto fail;
+	}
 	ret = snd_rawmidi_new(card, "AIY Buzzer", 0, 1, 0, &rmidi);
 	if (ret)
 		goto fail;
@@ -1383,6 +1798,45 @@ static void aiy_midi_remove(void *data)
 
 	cancel_work_sync(&p->midi_work);
 	aiy_midi_destroy(p);
+}
+
+/* The front LED is optional: without it the driver runs as a button-LED driver. */
+static int aiy_probe_front(struct device *dev, struct aiy_patterns *p)
+{
+	struct aiy_patterns *f;
+	struct led_classdev *led;
+	struct module *owner;
+	int ret;
+
+	led = aiy_get_led(led_front, &owner);
+	if (!led) {
+		dev_info(dev, "front LED %s not found, front_* files absent\n", led_front);
+		return 0;
+	}
+	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
+	if (!f) {
+		module_put(owner);
+		return -ENOMEM;
+	}
+	mutex_init(&f->lock);
+	INIT_DELAYED_WORK(&f->pattern_work, aiy_pattern_frame);
+	f->single = true;
+	f->rgb[0] = led;
+	f->owner[0] = owner;
+	f->color = 0xffffff;
+	f->brightness = 255;
+	f->period_ms = PERIOD_DEFAULT_MS;
+	for (int c = 0; c < 3; c++)
+		f->last[c] = -1;
+	ret = devm_add_action_or_reset(dev, aiy_put_leds, f);
+	if (ret)
+		return ret;
+	ret = devm_device_add_group(dev, &aiy_front_group);
+	if (ret)
+		return ret;
+	p->front = f;
+	dev_info(dev, "front LED %s\n", led_front);
+	return 0;
 }
 
 static int aiy_probe(struct platform_device *pdev)
@@ -1412,6 +1866,11 @@ static int aiy_probe(struct platform_device *pdev)
 		p->last[c] = -1;
 	platform_set_drvdata(pdev, p);
 
+	vol[0] = min(volume, 100U);
+	vol[1] = min(drum_volume, 100U);
+	ret = aiy_buzzer_get(dev);
+	if (ret)
+		return ret;
 	ret = devm_add_action(dev, aiy_put_leds, p);
 	if (ret)
 		return ret;
@@ -1420,6 +1879,10 @@ static int aiy_probe(struct platform_device *pdev)
 		if (!p->rgb[c])
 			return dev_err_probe(dev, -EPROBE_DEFER, "LED %s not found\n", names[c]);
 	}
+
+	ret = aiy_probe_front(dev, p);
+	if (ret)
+		return ret;
 
 	/* Runs before aiy_put_leds at removal. */
 	ret = devm_add_action_or_reset(dev, aiy_stop, p);
@@ -1439,7 +1902,7 @@ static int aiy_probe(struct platform_device *pdev)
 		schedule_work(&p->midi_work);
 	}
 	dev_info(dev, "button LED %s %s %s, buzzer %s\n", names[0], names[1], names[2],
-		 aiy_have_beeper() ? "found" : "not found yet");
+		 aiy_have_beeper() ? "found" : "absent");
 	return 0;
 }
 
@@ -1465,83 +1928,7 @@ static struct platform_driver aiy_driver = {
 	},
 };
 
-static int aiy_beeper_connect(struct input_handler *handler, struct input_dev *dev,
-			      const struct input_device_id *id)
-{
-	struct input_handle *handle;
-	unsigned long flags;
-	int ret;
-
-	spin_lock_irqsave(&beeper_lock, flags);
-	ret = beeper ? -EBUSY : 0;
-	spin_unlock_irqrestore(&beeper_lock, flags);
-	if (ret)
-		return ret;
-
-	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
-	if (!handle)
-		return -ENOMEM;
-	handle->dev = dev;
-	handle->handler = handler;
-	handle->name = "aiy-patterns";
-	ret = input_register_handle(handle);
-	if (ret) {
-		kfree(handle);
-		return ret;
-	}
-	spin_lock_irqsave(&beeper_lock, flags);
-	beeper = handle;
-	spin_unlock_irqrestore(&beeper_lock, flags);
-	return 0;
-}
-
-static void aiy_beeper_disconnect(struct input_handle *handle)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&beeper_lock, flags);
-	if (beeper == handle)
-		beeper = NULL;
-	spin_unlock_irqrestore(&beeper_lock, flags);
-	input_unregister_handle(handle);
-	kfree(handle);
-}
-
-static const struct input_device_id aiy_beeper_ids[] = {
-	{
-		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_SNDBIT,
-		.evbit = { BIT_MASK(EV_SND) },
-		.sndbit = { BIT_MASK(SND_TONE) },
-	},
-	{ }
-};
-
-static struct input_handler aiy_beeper_handler = {
-	.connect = aiy_beeper_connect,
-	.disconnect = aiy_beeper_disconnect,
-	.name = "aiy-patterns",
-	.id_table = aiy_beeper_ids,
-};
-
-static int __init aiy_init(void)
-{
-	int ret = input_register_handler(&aiy_beeper_handler);
-
-	if (ret)
-		return ret;
-	ret = platform_driver_register(&aiy_driver);
-	if (ret)
-		input_unregister_handler(&aiy_beeper_handler);
-	return ret;
-}
-module_init(aiy_init);
-
-static void __exit aiy_exit(void)
-{
-	platform_driver_unregister(&aiy_driver);
-	input_unregister_handler(&aiy_beeper_handler);
-}
-module_exit(aiy_exit);
+module_platform_driver(aiy_driver);
 
 MODULE_DESCRIPTION("Light and tone patterns for the Google AIY Vision Bonnet button LED and buzzer");
 MODULE_SOFTDEP("pre: leds-ktd202x");

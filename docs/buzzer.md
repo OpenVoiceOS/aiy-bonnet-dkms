@@ -3,9 +3,42 @@
 The buzzer of the bonnet is passive and connects to Pi GPIO22. The overlay `aiy-buzzer` makes two devices:
 
 - `pwm-gpio` toggles GPIO22 from a kernel high-resolution timer (software PWM).
-- `pwm-beeper` uses that PWM and is an input device that plays `EV_SND` events.
+- `aiy-buzzer` is a node with the property `pwms` that points to that PWM.
 
-The `aiy-patterns` driver sends its tones to the first input device that can play `SND_TONE`.
+The `aiy-patterns` driver owns the PWM. It sets the period from the tone and the duty cycle from the `volume` option. Without the node `aiy-buzzer`, the driver has no buzzer, and a write to `sound` gives the error `No such device`.
+
+## Volume
+
+The volume has two channels: the melody and the drums. Melody covers the MIDI notes and all other tones (sounds and boot chirp). Drums cover the MIDI drum effects. The duty cycle of a tone is `volume / 2` percent, so 100 gives the maximum 50 % and 0 is silent. A change applies from the next tone.
+
+## Mixer controls
+
+With `midi=1`, the ALSA card `AIY Buzzer` has these mixer controls. Each control that matches an option reads and writes the same variable as the option, so a change in one shows in the other. A change applies from the next tone or MIDI message.
+
+| Control | Values | Option | Effect |
+| :--- | :--- | :--- | :--- |
+| `Melody Playback Volume` | 0 to 100 | `volume` (initial) | The volume of the melody |
+| `Melody Playback Switch` | on, off | none | Off mutes the melody |
+| `Drums Playback Volume` | 0 to 100 | `drum_volume` (initial) | The volume of the drums. It does not depend on the melody volume |
+| `Drums Playback Switch` | on, off | `midi_drums` | On plays channel 10 as drum effects. Off plays no drum effects, and channel 10 is silent unless `MIDI Channel` is 10 |
+| `MIDI LED Mode` | Off, Note, Channel | `midi_led` | What the button LED shows. See [MIDI LED](#midi-led) |
+| `MIDI Note Mode` | highest, last, arpeggio | `midi_mode` | The note that sounds when notes overlap |
+| `MIDI Channel` | All, 1 to 16 | `midi_channel` | Play only this channel. All plays every channel except 10 |
+| `MIDI Arpeggio Step` | 10 to 200 | `midi_arpeggio_ms` | The time of each note in `arpeggio` mode, in ms |
+
+`alsamixer -c <card>` shows the volumes, the switches and the enumerated controls. A plain integer control without `Volume` or `Switch` in its name shows only in `amixer`. The arpeggio step is such a control: its value is a time in ms, not a level.
+
+```bash
+amixer -c AIYBuzzer sset 'Melody' 10
+amixer -c AIYBuzzer sset 'Drums' 4
+sudo alsactl store AIYBuzzer      # keep the values over a reboot
+```
+
+The module options `volume` and `drum_volume` (0 to 100, default 50, set at load time only) give the initial values of the volume controls. The melody switch starts on. `alsactl restore` at boot sets the stored values. Without `midi=1`, the options are the only volume setting.
+
+```bash
+echo 'options aiy-patterns volume=10 drum_volume=4' | sudo tee -a /etc/modprobe.d/aiy-patterns-midi.conf
+```
 
 ## Sound files
 
@@ -44,16 +77,6 @@ echo heartbeat > $D/sound
 echo off > $D/sound
 ```
 
-## Direct tones
-
-A program can also play a tone through the input device. Find it by name:
-
-```bash
-grep -l pwm-beeper /sys/class/input/input*/name
-```
-
-Write an `EV_SND` event with the code `SND_TONE` and the frequency in Hz as the value to its `/dev/input/eventN` file. The value 0 stops the tone. The tones of `aiy-patterns` and the tones of a program go to the same buzzer, so the last one wins.
-
 ## MIDI synth
 
 With the module option `midi=1`, the `aiy-patterns` driver registers an ALSA card `AIY Buzzer` with one MIDI output port. The port plays notes on the buzzer. No daemon is necessary. The option is off by default. The driver registers the card after the probe, so a fault in the card does not stop the LED driver or the boot.
@@ -75,7 +98,7 @@ The buzzer plays one note at a time. The driver does these steps:
 - Pitch bend: plus or minus 2 semitones.
 - Controllers 120 (all sound off) and 123 (all notes off) stop the notes. Controller 121 resets the pitch bend. The system reset byte `FF` resets all.
 - Channel 10 (drums) is ignored.
-- Velocity does not change the volume. `pwm-beeper` always uses a duty cycle of 50 %.
+- Velocity does not change the volume. The mixer controls set the volume for all notes.
 
 When the last program closes the port, the buzzer stops.
 
@@ -89,23 +112,50 @@ These options can change at run time, in `/sys/module/aiy_patterns/parameters/`.
 | `midi_mode` | `highest`, `last`, `arpeggio` | `highest` | The note that sounds when notes overlap: the highest note, the last note, or each held note in turn |
 | `midi_arpeggio_ms` | 10 to 200 | 30 | The time of each note in `arpeggio` mode |
 | `midi_channel` | 0 to 16 | 0 | Play only this channel. 0 plays all channels except 10 |
-| `midi_led` | 0, 1 | 0 | Light the button LED with the notes. See [MIDI LED](#midi-led) |
+| `midi_led` | `off`, `note`, `channel` | `off` | Light the button LED with the notes. See [MIDI LED](#midi-led) |
+| `midi_drums` | 0, 1 | 0 | Play channel 10 as drum effects. See [MIDI drums](#midi-drums) |
+| `volume` | 0 to 100 | 50 | The initial melody volume. Set it at load time only. See [Volume](#volume) |
+| `drum_volume` | 0 to 100 | 50 | The initial drum volume. Set it at load time only |
 | `midi_index` | ALSA index | -2 | The card index. -2 uses any free index except 0, so the card does not become the default sound card |
 
 For a song with many tracks, use `midi_channel` to play only the melody track, or `midi_mode=highest` to play the top note of all tracks.
 
 ### MIDI LED
 
-With `midi_led=1`, the LED shows the note that sounds. The pitch class gives the hue: C is red, and the hue turns through the 12 notes of the octave. The velocity of the note gives the level. When no note is held, the LED is off. `pattern_brightness` scales the level.
+With `midi_led` set to `note` or `channel`, the LED shows the note that sounds. The velocity of the note gives the level, and `pattern_brightness` scales it. When no note is held, the LED is off.
+
+| Value | Hue |
+| :--- | :--- |
+| `off` | The LED does not show notes. This is the default |
+| `note` | The pitch class: C is red, and the hue turns through the 12 notes of the octave |
+| `channel` | The MIDI channel of the note that sounds: 16 steps around the colour wheel, channel 1 red |
+
+The values `0` and `n` mean `off`. The values `1` and `y` mean `note`. Reading the option returns the name of the mode.
 
 The LED shows notes only while the `pattern` is `off`. A running pattern or boot stage keeps the LED, and the notes do not change it. This keeps the boot stages and the ready state unchanged. When a note ends, the driver does not restore a pattern, because none ran. A write to an LED file in `/sys/class/leds` takes the LED from the driver until the next note.
 
 ```bash
-echo 1 | sudo tee /sys/module/aiy_patterns/parameters/midi_led
+echo channel | sudo tee /sys/module/aiy_patterns/parameters/midi_led
 ```
+
+### MIDI drums
+
+With `midi_drums=1`, a note on channel 10 starts a short effect that takes over the buzzer. When the effect ends, the melody note that sounded before resumes. Channel 10 does not play pitched notes. With `midi_drums=0`, channel 10 is silent, or plays pitched notes when `midi_channel` is 10.
+
+| Note | Effect |
+| :--- | :--- |
+| 35, 36 (kick) | Pitch drop from 160 Hz to 50 Hz in 50 ms |
+| 41, 43, 45, 47, 48, 50 (toms) | Pitch drop to 50 Hz in 50 ms, from 100 Hz (note 41) to 235 Hz (note 50) |
+| 38, 40 (snare) | Noise for 70 ms |
+| 42, 44 (closed hat) | High noise for 15 ms |
+| 46 (open hat) | High noise for 60 ms |
+| 49, 51, 52, 53, 55, 57, 59 (crash, ride) | High noise for 150 ms |
+| other notes | Noise tick of 8 ms |
+
+The pitch changes every 0.7 ms. Noise uses a 16-bit LFSR to pick each pitch. The buzzer has one tone, so the velocity does not change the sound. With `midi_led` set to `note` or `channel`, each hit flashes the LED white, and the velocity sets the level.
 
 ### Timing
 
 A tone change reaches GPIO22 approximately 2 ms after the event (measured on a Pi Zero, with outliers to 12 ms). An arpeggio step of less than 10 ms does not sound as separate notes.
 
-The tones of the MIDI port, the sound patterns and other programs go to the same buzzer, so the last one wins.
+The tones of the MIDI port and the sound patterns go to the same buzzer, so the last one wins.
