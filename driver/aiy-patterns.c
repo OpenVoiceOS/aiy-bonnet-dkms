@@ -449,8 +449,9 @@ static const struct aiy_sound_desc sounds[] = {
 static_assert(ARRAY_SIZE(sounds) == SND_COUNT);
 
 /*
- * Called with p->lock held. Skips a channel that already has its value.
- * led_set_brightness() defers a blocking (I2C) LED to the LED core workqueue.
+ * Called with p->lock held, so the caller may sleep. Skips a channel that
+ * already has its value. last[] holds only a value that the LED accepted: after
+ * a failed write the next frame sends the channel again.
  */
 static void aiy_show(struct aiy_patterns *p, u32 rgb)
 {
@@ -460,7 +461,11 @@ static void aiy_show(struct aiy_patterns *p, u32 rgb)
 
 		if (v == p->last[c])
 			continue;
-		led_set_brightness(p->rgb[c], v);
+		if (led_set_brightness_sync(p->rgb[c], v)) {
+			/* The LED core stored v; restore it so aiy_taken_over() sees no foreign write. */
+			p->rgb[c]->brightness = p->last[c] < 0 ? 0 : p->last[c];
+			continue;
+		}
 		p->last[c] = v;
 	}
 }
