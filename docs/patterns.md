@@ -63,7 +63,7 @@ The front LED is off after the driver loads. It never follows the button LED, an
 
 The three colours of the LED are also the Linux LEDs `ktd202x:led1` (red), `ktd202x:led2` (green) and `ktd202x:led3` (blue). A write to the `brightness` of one of them, or a trigger that changes it, stops the pattern on the next frame (`pattern` becomes `off`). The LED files and the patterns do not fight.
 
-The driver writes each colour with a synchronous LED call. When the LED chip rejects a write, the driver keeps the old value and sends the colour again on the next frame.
+The driver writes each colour with a synchronous LED call. When the LED chip rejects a write, the driver keeps the old value. An animated pattern sends the colour again on its next frame. A static pattern, a `say` LED change or a MIDI LED change sends it again only at the next change.
 
 ## Patterns
 
