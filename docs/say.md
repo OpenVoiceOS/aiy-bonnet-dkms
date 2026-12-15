@@ -1,6 +1,6 @@
 # Speech
 
-The file `say` makes the buzzer chatter like a toy droid. It does not say real words. The driver turns the letters of a text into short chirps, hisses, clicks and hums. The same text always sounds the same.
+The file `say` makes the buzzer chatter like a toy droid. It does not say real words. The driver turns the letters of a text into short chirps, hisses, clicks and hums. The same text always sounds the same. A read of `say` returns the last text that was written, or an empty line.
 
 ```bash
 echo "hello there?" > /sys/bus/platform/drivers/aiy-patterns/*/say

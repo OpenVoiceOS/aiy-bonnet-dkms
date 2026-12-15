@@ -32,6 +32,11 @@ A write to a colour, the brightness or the value changes a running pattern at on
 | `pattern_period_ms` | read, write | 300 to 20000 | 3000 | The length of one animation cycle |
 | `pattern_brightness` | read, write | 0 to 255 | 255 | Scales the output of every pattern |
 | `pattern_value` | read, write | 0 to 100 | 0 | The percentage that `level` and `progress` show |
+| `frame` | read | `RRGGBB` for the button LED, then `RRGGBB` for the front LED | — | The colours that the driver last sent to the LEDs |
+
+Every file reads back the last state that the driver sent. The files `stage` and `say` read back too: see [Boot](boot.md) and [Speech](say.md).
+
+The file `frame` has one value for each LED, separated by spaces, with a newline at the end. The first value is the button LED. The second value is the front LED, and it is present only when the front LED exists. The front LED has one channel, so its value repeats the brightness in all three bytes. A LED that the driver has not written yet reads `000000`.
 
 The driver clamps a period out of range to 300 or 20000. A brightness above 255, a value above 100, a bad colour or an unknown pattern name gives the error `Invalid argument`, and the file keeps its value.
 

@@ -1031,6 +1031,35 @@ static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
 	return count;
 }
 
+/* The last stage that showed on the LED, or "none". */
+static ssize_t stage_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+
+	guard(mutex)(&p->lock);
+	return sysfs_emit(buf, "%s\n", p->stage_shown < 0 ? "none" : stages[p->stage_shown].name);
+}
+
+/*
+ * The colours that the driver last sent: the button LED as RRGGBB, then the
+ * front LED (when present) as its brightness in all three channels.
+ */
+static ssize_t frame_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_patterns *p = dev_get_drvdata(dev);
+	ssize_t len;
+
+	scoped_guard(mutex, &p->lock)
+		len = sysfs_emit(buf, "%02x%02x%02x", max(p->last[0], 0), max(p->last[1], 0),
+				 max(p->last[2], 0));
+	if (p->front) {
+		guard(mutex)(&p->front->lock);
+		len += sysfs_emit_at(buf, len, " %02x%02x%02x", max(p->front->last[0], 0),
+				     max(p->front->last[0], 0), max(p->front->last[0], 0));
+	}
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
 /*
  * Speech: the text becomes a list of segments, and one hrtimer plays them.
  * Vowel groups chirp on the melody channel. Consonants are noise or a hum on
@@ -1059,6 +1088,8 @@ struct aiy_say {
 	struct hrtimer timer;
 	struct work_struct led_work;	/* the LED needs p->lock, a mutex */
 	u32 led;
+	char text[SAY_MAX_TEXT + 1];	/* the last text written; guarded by write_lock */
+	size_t text_len;
 	bool active;
 	int n, i;			/* segments, and the one that plays */
 	u32 t_us;			/* time played of segment i */
@@ -1307,6 +1338,8 @@ static ssize_t say_store(struct device *dev, struct device_attribute *attr,
 
 	guard(mutex)(&s->write_lock);
 	hrtimer_cancel(&s->timer);
+	memcpy(s->text, buf, len);
+	s->text_len = len;
 	say_parse(s, buf, len);
 	spin_lock_irqsave(&s->lock, flags);
 	if (!s->n) {
@@ -1324,6 +1357,15 @@ static ssize_t say_store(struct device *dev, struct device_attribute *attr,
 	return count;
 }
 
+/* The last text that was written. */
+static ssize_t say_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct aiy_say *s = ((struct aiy_patterns *)dev_get_drvdata(dev))->say;
+
+	guard(mutex)(&s->write_lock);
+	return sysfs_emit(buf, "%.*s\n", (int)s->text_len, s->text);
+}
+
 static void aiy_say_stop(struct aiy_say *s)
 {
 	unsigned long flags;
@@ -1339,8 +1381,9 @@ static void aiy_say_stop(struct aiy_say *s)
 }
 
 static DEVICE_ATTR_RW(pattern);
-static DEVICE_ATTR_WO(say);
-static DEVICE_ATTR_WO(stage);
+static DEVICE_ATTR_RW(say);
+static DEVICE_ATTR_RW(stage);
+static DEVICE_ATTR_RO(frame);
 static DEVICE_ATTR_RO(patterns);
 static DEVICE_ATTR_RW(pattern_color);
 static DEVICE_ATTR_RW(pattern_color2);
@@ -1359,6 +1402,7 @@ static struct attribute *aiy_attrs[] = {
 	&dev_attr_pattern.attr,
 	&dev_attr_stage.attr,
 	&dev_attr_say.attr,
+	&dev_attr_frame.attr,
 	&dev_attr_patterns.attr,
 	&dev_attr_pattern_color.attr,
 	&dev_attr_pattern_color2.attr,

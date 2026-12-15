@@ -1,6 +1,6 @@
 # Boot and shutdown
 
-During boot the button LED is a progress light. The driver renders each stage. Userspace only writes the name of the stage to the file `/sys/devices/platform/aiy-patterns/stage`.
+During boot the button LED is a progress light. The driver renders each stage. Userspace only writes the name of the stage to the file `/sys/devices/platform/aiy-patterns/stage`. A read of the file returns the last stage that the LED showed, or `none`.
 
 | Stage | Written by | LED |
 | :--- | :--- | :--- |
