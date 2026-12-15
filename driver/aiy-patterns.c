@@ -96,6 +96,7 @@ static const u8 breathe_lut[64] = {
 };
 
 struct aiy_patterns;
+struct aiy_say;
 
 struct aiy_pattern_desc {
 	const char *name;
@@ -143,6 +144,7 @@ struct aiy_patterns {
 	struct work_struct midi_work;
 	struct platform_device *midi_child;
 	struct snd_card *midi_card;
+	struct aiy_say *say;
 };
 
 /* The buzzer PWM; buzzer_lock guards the pointer and the PWM state. */
@@ -161,29 +163,52 @@ MODULE_PARM_DESC(drum_volume, "Initial volume of the MIDI drum effects, 0-100");
 /* Mixer state: index 0 melody and all non-MIDI tones, index 1 drums. */
 static int vol[2] = { 50, 50 };
 static bool melody_on = true;
+static bool speaking;	/* speech owns the buzzer; guarded by buzzer_lock */
 
-/* The pwm-gpio chip is atomic, so the hrtimers of the MIDI synth can call this. */
-static int aiy_send_tone(int hz, bool drum)
+static bool midi_drums;
+module_param(midi_drums, bool, 0644);
+MODULE_PARM_DESC(midi_drums, "Play channel 10 as drum effects on the buzzer");
+
+enum { MIDI_LED_OFF, MIDI_LED_NOTE, MIDI_LED_CHANNEL };
+static const char * const midi_led_modes[] = { "off", "note", "channel" };
+static uint midi_led;
+
+/*
+ * The pwm-gpio chip is atomic, so the hrtimers of the MIDI synth can call this.
+ * While speech owns the buzzer, only speech tones go through.
+ */
+static int aiy_send_tone(int hz, bool drum, bool say)
 {
 	struct pwm_state state;
 	unsigned long flags;
 	int ret = -ENODEV;
 
 	spin_lock_irqsave(&buzzer_lock, flags);
-	if (buzzer) {
+	if (speaking && !say) {
+		ret = -EBUSY;
+	} else if (buzzer) {
 		pwm_init_state(buzzer, &state);
 		state.enabled = hz > 0;
 		if (hz > 0) {
 			int ch = drum;
 
 			state.period = NSEC_PER_SEC / hz;
-			state.duty_cycle = (drum || READ_ONCE(melody_on)) ?
+			state.duty_cycle = (drum ? READ_ONCE(midi_drums) : READ_ONCE(melody_on)) ?
 				div_u64((u64)state.period * READ_ONCE(vol[ch]), 200) : 0;
 		}
 		ret = pwm_apply_atomic(buzzer, &state);
 	}
 	spin_unlock_irqrestore(&buzzer_lock, flags);
 	return ret;
+}
+
+static void aiy_set_speaking(bool on)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&buzzer_lock, flags);
+	speaking = on;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 }
 
 static bool aiy_have_beeper(void)
@@ -239,6 +264,15 @@ static u32 aiy_scale(u32 rgb, u32 level)
 	return (((rgb >> 16) & 0xff) * level / 255) << 16 |
 	       (((rgb >> 8) & 0xff) * level / 255) << 8 |
 	       (rgb & 0xff) * level / 255;
+}
+
+/* One step of the 16-bit LFSR that makes noise: a pitch in lo..hi-1. */
+static int aiy_noise_hz(u16 *lfsr, int lo, int hi)
+{
+	u16 l = *lfsr;
+
+	*lfsr = l >> 1 | ((l ^ l >> 2 ^ l >> 3 ^ l >> 5) & 1) << 15;
+	return lo + *lfsr % (hi - lo);
 }
 
 /* Weight 0 gives a, 255 gives b. */
@@ -620,7 +654,7 @@ static void aiy_sound_tick(struct work_struct *work)
 		p->sound = SND_OFF;
 		hz = 0;
 	}
-	if (hz != p->tone && !aiy_send_tone(hz, false))
+	if (hz != p->tone && !aiy_send_tone(hz, false, false))
 		p->tone = hz;
 	if (p->sound != SND_OFF)
 		schedule_delayed_work(&p->sound_work, msecs_to_jiffies(SOUND_TICK_MS));
@@ -999,7 +1033,315 @@ static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
 	return count;
 }
 
+/*
+ * Speech: the text becomes a list of segments, and one hrtimer plays them.
+ * Vowel groups chirp on the melody channel. Consonants are noise or a hum on
+ * the drum channel. While a text plays, MIDI and sound tones do not reach the buzzer.
+ */
+#define SAY_MAX_TEXT	256
+#define SAY_MAX_SEG	(2 * SAY_MAX_TEXT + 8)	/* a delimiter makes at most two segments */
+#define SAY_NOISE_US	700
+#define SAY_GLIDE_US	2000
+#define SAY_TRILL_US	10000
+
+enum say_kind { SAY_REST, SAY_GLIDE, SAY_TRILL, SAY_NOISE, SAY_HUM };
+
+struct say_seg {
+	u8 kind;
+	u8 vowel;	/* 0..5 for the hue in note mode */
+	u8 word;	/* word number mod 16 for the hue in channel mode */
+	u16 ms;
+	u16 hz0, hz1;
+};
+
+struct aiy_say {
+	struct aiy_patterns *p;
+	struct mutex write_lock;	/* one text is parsed at a time */
+	spinlock_t lock;		/* guards everything below; the timer takes it */
+	struct hrtimer timer;
+	struct work_struct led_work;	/* the LED needs p->lock, a mutex */
+	u32 led;
+	bool active;
+	int n, i;			/* segments, and the one that plays */
+	u32 t_us;			/* time played of segment i */
+	u16 lfsr;
+	struct say_seg seg[SAY_MAX_SEG];
+};
+
+static const char say_vowels[] = "aeiouy";
+static const u16 say_vowel_hz[] = { 1500, 2000, 2600, 1100, 800, 2300 };
+
+static u32 say_mix(u32 h, u32 k)
+{
+	h ^= k * 0x9e3779b1;
+	h ^= h >> 15;
+	h *= 2246822519U;
+	return h ^ h >> 13;
+}
+
+static void say_add(struct aiy_say *s, enum say_kind kind, u32 ms, u32 hz0, u32 hz1,
+		    u8 vowel, u8 word)
+{
+	s->seg[s->n++] = (struct say_seg){ kind, vowel, word, ms, hz0, hz1 };
+}
+
+/* A gap does not stack on another gap, and does not start the text. */
+static void say_gap(struct aiy_say *s, u32 ms)
+{
+	if (!s->n)
+		return;
+	if (s->seg[s->n - 1].kind == SAY_REST)
+		s->seg[s->n - 1].ms = max_t(u32, s->seg[s->n - 1].ms, ms);
+	else
+		say_add(s, SAY_REST, ms, 0, 0, 0, 0);
+}
+
+/*
+ * Caller holds write_lock and the timer is stopped. Keeps ASCII letters,
+ * lowercased, and the marks , . ; : ? !; every other space is one space,
+ * and every other byte is dropped.
+ */
+static size_t say_clean(char *out, const char *buf, size_t len)
+{
+	size_t n = 0;
+
+	for (size_t i = 0; i < len; i++) {
+		u8 c = buf[i];
+
+		if (c >= 'A' && c <= 'Z')
+			c |= 0x20;
+		if (c == '\t' || c == '\r' || c == '\n')
+			c = ' ';
+		if ((c >= 'a' && c <= 'z') || (c && strchr(" ,.;:?!", c)))
+			out[n++] = c;
+	}
+	out[n] = 0;
+	return n;
+}
+
+static void say_parse(struct aiy_say *s, const char *buf, size_t len)
+{
+	char txt[SAY_MAX_TEXT + 1];
+	size_t n = say_clean(txt, buf, len), i = 0;
+	u8 word = 0;
+
+	s->n = 0;
+	while (i < n) {
+		u32 h = 2166136261U, k = 0;
+		size_t end = i;
+
+		switch (txt[i]) {
+		case ' ':
+			say_gap(s, 40);
+			break;
+		case ',':
+			say_gap(s, 120);
+			break;
+		case '.': case ';': case ':':
+			say_gap(s, 250);
+			break;
+		case '?':
+			say_add(s, SAY_GLIDE, 180, 900, 2700, 2, word);
+			say_gap(s, 250);
+			break;
+		case '!':
+			say_add(s, SAY_TRILL, 100, 2400, 3200, 1, word);
+			say_gap(s, 250);
+			break;
+		default:
+			/* A word: the hash of its letters seeds every sound in it. */
+			while (end < n && txt[end] >= 'a')
+				h = (h ^ txt[end++]) * 16777619U;
+		}
+		if (end == i) {
+			i++;
+			continue;
+		}
+		while (i < end) {
+			u32 g = say_mix(h, k++);
+			const char *v = strchr(say_vowels, txt[i]);
+
+			if (v) {
+				u32 hz = say_vowel_hz[v - say_vowels] * (900 + g % 200) / 1000;
+				u32 ms = 60 + (g >> 8) % 81;
+				u8 vowel = v - say_vowels;
+
+				for (i++; i < end && strchr(say_vowels, txt[i]); i++)
+					ms += 10;
+				ms = min(ms, 140U);
+				if (g >> 16 & 1)
+					say_add(s, SAY_GLIDE, ms, hz, hz * 13 / 10, vowel, word);
+				else
+					say_add(s, SAY_GLIDE, ms, hz * 13 / 10, hz, vowel, word);
+			} else if (txt[i] == 's' && i + 1 < end && txt[i + 1] == 'h') {
+				say_add(s, SAY_NOISE, 20 + g % 21, 3000, 6000, 0xff, word);
+				i += 2;
+			} else {
+				char c = txt[i++];
+
+				if (strchr("szcxj", c))
+					say_add(s, SAY_NOISE, 20 + g % 21, 3000, 6000, 0xff, word);
+				else if (strchr("tkpbdgq", c))
+					say_add(s, SAY_NOISE, 8, 200, 2000, 0xff, word);
+				else
+					say_add(s, SAY_HUM, 30, 150 + g % 150, 0, 0xff, word);
+			}
+		}
+		word = (word + 1) & 15;
+	}
+	while (s->n && s->seg[s->n - 1].kind == SAY_REST)
+		s->n--;
+}
+
+/* Caller holds s->lock. The LED follows the segment that starts. */
+static void say_light(struct aiy_say *s, const struct say_seg *g)
+{
+	int mode = READ_ONCE(midi_led);
+	u32 rgb = 0;
+
+	if (mode && (g->kind == SAY_NOISE || g->kind == SAY_HUM)) {
+		rgb = aiy_scale(0xffffff, 128);
+	} else if (mode && g->kind != SAY_REST) {
+		u32 hue = mode == MIDI_LED_NOTE ? g->vowel * HUE_STEPS / 6 : g->word * HUE_STEPS / 16;
+
+		rgb = aiy_hue_rgb(hue);
+	}
+	if (rgb != s->led) {
+		s->led = rgb;
+		schedule_work(&s->led_work);
+	}
+}
+
+static void say_led(struct work_struct *work)
+{
+	struct aiy_say *s = container_of(work, struct aiy_say, led_work);
+	struct aiy_patterns *p = s->p;
+	unsigned long flags;
+	u32 rgb;
+
+	spin_lock_irqsave(&s->lock, flags);
+	rgb = s->led;
+	spin_unlock_irqrestore(&s->lock, flags);
+
+	guard(mutex)(&p->lock);
+	if (p->pattern == PAT_OFF && !p->stopped)
+		aiy_show(p, rgb);
+}
+
+/* Caller holds s->lock. Silences the buzzer and hands it back. */
+static void say_finish(struct aiy_say *s)
+{
+	s->active = false;
+	aiy_send_tone(0, false, true);
+	aiy_set_speaking(false);
+	s->led = 0;
+	schedule_work(&s->led_work);
+}
+
+static enum hrtimer_restart say_step(struct hrtimer *t)
+{
+	struct aiy_say *s = container_of(t, struct aiy_say, timer);
+	const struct say_seg *g;
+	u32 dur, step;
+	unsigned long flags;
+	int hz = 0;
+	bool drum = false;
+
+	spin_lock_irqsave(&s->lock, flags);
+	if (!s->active) {
+		spin_unlock_irqrestore(&s->lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	g = &s->seg[s->i];
+	dur = g->ms * 1000;
+	if (!s->t_us)
+		say_light(s, g);
+	switch (g->kind) {
+	case SAY_GLIDE:
+		hz = g->hz0 + ((int)g->hz1 - (int)g->hz0) * (int)s->t_us / (int)dur;
+		step = SAY_GLIDE_US;
+		break;
+	case SAY_TRILL:
+		hz = s->t_us / SAY_TRILL_US & 1 ? g->hz1 : g->hz0;
+		step = SAY_TRILL_US;
+		break;
+	case SAY_NOISE:
+		hz = aiy_noise_hz(&s->lfsr, g->hz0, g->hz1);
+		drum = true;
+		step = SAY_NOISE_US;
+		break;
+	case SAY_HUM:
+		hz = g->hz0;
+		drum = true;
+		step = dur;
+		break;
+	default:
+		step = dur;
+	}
+	aiy_send_tone(hz, drum, true);
+	step = min(step, dur - s->t_us);
+	s->t_us += step;
+	if (s->t_us >= dur) {
+		s->t_us = 0;
+		if (++s->i >= s->n) {
+			say_finish(s);
+			spin_unlock_irqrestore(&s->lock, flags);
+			return HRTIMER_NORESTART;
+		}
+	}
+	spin_unlock_irqrestore(&s->lock, flags);
+	hrtimer_forward_now(t, ns_to_ktime((u64)step * 1000));
+	return HRTIMER_RESTART;
+}
+
+/* A text without sound stops the speech. A new text replaces the one that plays. */
+static ssize_t say_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct aiy_say *s = ((struct aiy_patterns *)dev_get_drvdata(dev))->say;
+	size_t len = count;
+	unsigned long flags;
+
+	if (len && buf[len - 1] == '\n')
+		len--;
+	if (len > SAY_MAX_TEXT)
+		return -EINVAL;
+
+	guard(mutex)(&s->write_lock);
+	hrtimer_cancel(&s->timer);
+	say_parse(s, buf, len);
+	spin_lock_irqsave(&s->lock, flags);
+	if (!s->n) {
+		if (s->active)
+			say_finish(s);
+	} else {
+		aiy_set_speaking(true);
+		s->active = true;
+		s->i = 0;
+		s->t_us = 0;
+		s->lfsr = 0xace1;
+		hrtimer_start(&s->timer, ns_to_ktime(1000), HRTIMER_MODE_REL);
+	}
+	spin_unlock_irqrestore(&s->lock, flags);
+	return count;
+}
+
+static void aiy_say_stop(struct aiy_say *s)
+{
+	unsigned long flags;
+
+	mutex_lock(&s->write_lock);
+	hrtimer_cancel(&s->timer);
+	spin_lock_irqsave(&s->lock, flags);
+	if (s->active)
+		say_finish(s);
+	spin_unlock_irqrestore(&s->lock, flags);
+	mutex_unlock(&s->write_lock);
+	cancel_work_sync(&s->led_work);
+}
+
 static DEVICE_ATTR_RW(pattern);
+static DEVICE_ATTR_WO(say);
 static DEVICE_ATTR_WO(stage);
 static DEVICE_ATTR_RO(patterns);
 static DEVICE_ATTR_RW(pattern_color);
@@ -1018,6 +1360,7 @@ static DEVICE_ATTR_RW(front_period_ms);
 static struct attribute *aiy_attrs[] = {
 	&dev_attr_pattern.attr,
 	&dev_attr_stage.attr,
+	&dev_attr_say.attr,
 	&dev_attr_patterns.attr,
 	&dev_attr_pattern_color.attr,
 	&dev_attr_pattern_color2.attr,
@@ -1094,6 +1437,7 @@ static void aiy_stop(void *data)
 		p->pattern = PAT_OFF;
 		p->sound = SND_OFF;
 	}
+	aiy_say_stop(p->say);
 	cancel_delayed_work_sync(&p->stage_work);
 	cancel_delayed_work_sync(&p->pattern_work);
 	cancel_delayed_work_sync(&p->sound_work);
@@ -1103,7 +1447,7 @@ static void aiy_stop(void *data)
 	for (int c = 0; c < 3; c++)
 		p->last[c] = -1;
 	aiy_show(p, 0);
-	aiy_send_tone(0, false);
+	aiy_send_tone(0, false, false);
 	p->tone = 0;
 }
 
@@ -1130,10 +1474,6 @@ MODULE_PARM_DESC(midi_channel, "Play only this MIDI channel, 1-16; 0 plays all c
 static uint midi_arpeggio_ms = 30;
 module_param(midi_arpeggio_ms, uint, 0644);
 MODULE_PARM_DESC(midi_arpeggio_ms, "Step of the arpeggio mode, ms (10-200)");
-
-enum { MIDI_LED_OFF, MIDI_LED_NOTE, MIDI_LED_CHANNEL };
-static const char * const midi_led_modes[] = { "off", "note", "channel" };
-static uint midi_led;
 
 enum { MIDI_MODE_HIGHEST, MIDI_MODE_LAST, MIDI_MODE_ARPEGGIO };
 static const char * const midi_note_modes[] = { "highest", "last", "arpeggio" };
@@ -1191,10 +1531,6 @@ static const struct kernel_param_ops midi_led_ops = {
 };
 module_param_cb(midi_led, &midi_led_ops, NULL, 0644);
 MODULE_PARM_DESC(midi_led, "Light the LED with the MIDI notes while no pattern runs: off, note (hue of the pitch class) or channel (hue of the MIDI channel)");
-
-static bool midi_drums;
-module_param(midi_drums, bool, 0644);
-MODULE_PARM_DESC(midi_drums, "Play channel 10 as drum effects on the buzzer");
 
 #define DRUM_STEP_US	700	/* time between two pitch changes of a drum hit */
 
@@ -1320,7 +1656,7 @@ static void aiy_midi_update(struct aiy_midi *m)
 		i = aiy_midi_pick(m);
 		hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 	}
-	if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false))
+	if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false, false))
 		m->tone = hz;
 	aiy_midi_light(m);
 	if (aiy_midi_arpeggio() && m->count > 1 && !hrtimer_active(&m->arp_timer))
@@ -1342,7 +1678,7 @@ static enum hrtimer_restart aiy_midi_arp_step(struct hrtimer *t)
 		int i = aiy_midi_pick(m);
 		int hz = aiy_midi_hz(m->note[i], m->bend[m->note_ch[i]]);
 
-		if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false))
+		if (!m->drum_steps && hz != m->tone && !aiy_send_tone(hz, false, false))
 			m->tone = hz;
 	}
 	aiy_midi_light(m);
@@ -1393,14 +1729,11 @@ static void aiy_midi_drum_tone(struct aiy_midi *m)
 	int hz;
 
 	if (m->drum_noise) {
-		u16 l = m->lfsr;
-
-		m->lfsr = l >> 1 | ((l ^ l >> 2 ^ l >> 3 ^ l >> 5) & 1) << 15;
-		hz = m->drum_hz0 + m->lfsr % (m->drum_hz1 - m->drum_hz0);
+		hz = aiy_noise_hz(&m->lfsr, m->drum_hz0, m->drum_hz1);
 	} else {
 		hz = m->drum_hz0 + (m->drum_hz1 - m->drum_hz0) * m->drum_step / m->drum_steps;
 	}
-	if (!aiy_send_tone(hz, true))
+	if (!aiy_send_tone(hz, true, false))
 		m->tone = hz;
 }
 
@@ -1575,7 +1908,7 @@ static void aiy_midi_free(struct snd_card *card)
 	m->led = 0;
 	cancel_work_sync(&m->led_work);
 	aiy_midi_led(&m->led_work);
-	aiy_send_tone(0, false);
+	aiy_send_tone(0, false, false);
 }
 
 /* Caller makes sure that aiy_midi_create does not run. */
@@ -1850,6 +2183,15 @@ static int aiy_probe(struct platform_device *pdev)
 	if (!p)
 		return -ENOMEM;
 	mutex_init(&p->lock);
+	p->say = devm_kzalloc(dev, sizeof(*p->say), GFP_KERNEL);
+	if (!p->say)
+		return -ENOMEM;
+	p->say->p = p;
+	mutex_init(&p->say->write_lock);
+	spin_lock_init(&p->say->lock);
+	hrtimer_init(&p->say->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	p->say->timer.function = say_step;
+	INIT_WORK(&p->say->led_work, say_led);
 	INIT_DELAYED_WORK(&p->pattern_work, aiy_pattern_frame);
 	INIT_DELAYED_WORK(&p->sound_work, aiy_sound_tick);
 	INIT_DELAYED_WORK(&p->stage_work, aiy_stage_next);
