@@ -287,20 +287,18 @@ static int ktd202x_brightness_set(struct led_classdev *led_cdev,
 	ret = ktd202x_update_bits(context->regmap,
 				  REG_LED_BASE + ch->channel_no, brightness);
 	if (ret < 0) {
-		dev_err(led_cdev->dev,
-			"failed to update brightness for channel %d: 0x%x\n",
-			ch->channel_no,
-			ret);
+		dev_err_ratelimited(led_cdev->dev,
+				    "failed to update brightness for channel %d: 0x%x\n",
+				    ch->channel_no, ret);
 		return ret;
 	}
 
 	ret = ktd202x_update_bits(context->regmap,
 				  REG_CHANNEL_BASE + ch->channel_no, state);
 	if (ret < 0) {
-		dev_err(led_cdev->dev,
-			"failed to set channel enable to 0x%x for channel %d\n",
-			state,
-			ch->channel_no);
+		dev_err_ratelimited(led_cdev->dev,
+				    "failed to set channel enable to 0x%x for channel %d\n",
+				    state, ch->channel_no);
 		return ret;
 	}
 	return 0;
