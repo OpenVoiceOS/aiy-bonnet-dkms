@@ -34,7 +34,7 @@ You can run the installer again.
 2. It removes the directory `/lib/modules/$(uname -r)/extra/aiy`, which can hold modules that were built by hand.
 3. It compiles the overlays and copies them to `/boot/firmware/overlays/`. It adds one `dtoverlay=` line for each overlay to the end of `/boot/firmware/config.txt`, if the line is not there.
 4. It installs the udev rule `90-aiy.rules`, the unit template `aiy-stage@.service` and the unit `aiy-stage-ready.service`. It enables that unit and adds one `aiy-stage@` instance to each boot target ([Boot and shutdown](boot.md)).
-5. It copies missing firmware files from `FW_DIR`, and prints a warning for each file that stays missing.
+5. It copies missing firmware files from `FW_DIR`, and prints one warning that lists the files that stay missing.
 
 The installer also removes the units `aiy-leds-*` and the file `/usr/local/sbin/aiy-leds-pattern`, when they exist. It renames `/etc/modprobe.d/aiy-bonnet.conf` to `aiy-bonnet.conf.bak`. Thus put your module options in a file with another name.
 

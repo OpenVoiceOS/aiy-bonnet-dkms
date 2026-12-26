@@ -37,7 +37,7 @@ A word is a run of letters. The driver hashes the lowercase letters of the word 
 
 | Letters | Sound | Length | Channel |
 | :--- | :--- | :--- | :--- |
-| A run of `a e i o u y` | One chirp. The first vowel of the run sets the pitch: `i` 2600 Hz, `y` 2300 Hz, `e` 2000 Hz, `a` 1500 Hz, `o` 1100 Hz, `u` 800 Hz. The hash changes the pitch by up to 10 % and glides it up or down by 30 % | 60 to 140 ms. Each extra vowel adds 10 ms, up to 140 ms | Melody |
+| A run of `a e i o u y` | One chirp. The first vowel of the run sets the pitch: `i` 2600 Hz, `y` 2300 Hz, `e` 2000 Hz, `a` 1500 Hz, `o` 1100 Hz, `u` 800 Hz. The hash changes the pitch by up to 10 %. The chirp glides from that pitch to a pitch 30 % higher, or from the higher pitch down to it | 60 to 140 ms. Each extra vowel adds 10 ms, up to 140 ms | Melody |
 | `s z c x j`, and `sh` | Hiss: noise from 3000 to 6000 Hz | 20 to 40 ms | Drums |
 | `t k p b d g q` | Click: noise from 200 to 2000 Hz | 8 ms | Drums |
 | `m n l r w v f h` | Hum: a steady tone from 150 to 299 Hz | 30 ms | Drums |
