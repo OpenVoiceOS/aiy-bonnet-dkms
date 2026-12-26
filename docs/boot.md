@@ -42,6 +42,8 @@ A stage unit does not run when the file `stage` does not exist at the start of t
 
 When the driver processes `ready`, the buzzer plays one `chirp` (160 ms). It chirps once for each load of the driver. About 60 s later, the driver sets `pattern` to `off`, when `pattern` is still `progress`.
 
+## Integration
+
 A drop-in, for example `/etc/systemd/system/aiy-stage-ready.service.d/ovos.conf`, can delay `ready` until an application is ready. Without a drop-in, `ready` follows `multi-user.target`.
 
 ## Check

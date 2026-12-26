@@ -14,7 +14,6 @@ The `aiy-patterns` driver shows light patterns on the RGB LED of the arcade butt
 ```bash
 D=$(dirname /sys/bus/platform/drivers/aiy-patterns/*/pattern)
 echo ff6000 > $D/pattern_color
-echo 2000 > $D/pattern_period_ms
 echo candle > $D/pattern
 ```
 
@@ -47,7 +46,7 @@ The driver clamps a period out of range to 300 or 20000. A brightness above 255,
 
 The file `frame` has one value for each LED, separated by spaces. The first value is the button LED. The second value is the front LED, and it is there only when the front LED exists. The front LED has one channel, so its value repeats the brightness in all three bytes. A channel that the driver has not written reads `00`.
 
-Members of the group `gpio` can write each writable file of this page. The udev rule `90-aiy.rules` sets the group and the write bit. The file `stage` is for root only. The other files are on the [Buzzer](buzzer.md), [Speech](say.md) and [Boot and shutdown](boot.md) pages.
+Members of the group `gpio` can write each writable file of this page. The udev rule `90-aiy.rules` sets the group and the write bit. Only root can write the file `stage`, and each user can read it. The other files are on the [Buzzer](buzzer.md), [Speech](say.md) and [Boot and shutdown](boot.md) pages.
 
 ## Front LED
 
@@ -60,7 +59,7 @@ The front LED (`ktd202x:led4`, the privacy LED of the Vision Bonnet) has one col
 | `front_brightness` | read, write | 0 to 255 | 255 | Scales the output of every pattern |
 | `front_value` | read, write | 0 to 100 | 0 | The percentage that `level` and `progress` show |
 
-The files follow the rules of the button files. A write to the brightness or the value changes a running pattern at once. A write to `front_pattern` or `front_period_ms` restarts the animation.
+The files follow the rules of the button files. A write to the brightness or the value changes a running pattern at once. A write to `front_pattern` with another name, or a write to `front_period_ms`, starts the animation again from its beginning.
 
 The front LED has no colour files. The patterns run in white, with black as the second colour. The LED shows the luminance of each frame, `(77 R + 151 G + 28 B) / 256`. Thus a pattern of a changing hue, such as `rainbow`, shows as a changing brightness.
 
@@ -73,7 +72,7 @@ The three colours of the button LED are also the Linux LEDs `ktd202x:led1` (red)
 - An animated pattern stops on its next frame, and `pattern` becomes `off`.
 - A static pattern (`solid`, `level`) keeps its name in `pattern`. The next write to a colour, the brightness or the value sets `pattern` to `off`.
 
-A write to `pattern` takes the LED back.
+A write to `pattern` takes the LED back. For the front LED `ktd202x:led4`, the same rules apply with `front_pattern`, `front_brightness` and `front_value`.
 
 The driver writes each colour with a synchronous LED call. When the LED chip rejects a write, the driver keeps the old value. An animated pattern sends the colour again on its next frame. A static pattern sends it again only at the next change.
 
@@ -103,6 +102,8 @@ The driver writes each colour with a synchronous LED call. When the LED chip rej
 | `progress` | yes | `level`, with a slow pulse toward `pattern_color` |
 
 When `pattern_color2` is `000000`, `level` makes the brightness proportional to `pattern_value`.
+
+The patterns `candle` and `twinkle` do not use the period. The driver advances each one every 40 ms. In `candle`, each step goes toward a random level. In `twinkle`, each flash starts at a random time.
 
 The [SJ201 pattern page](https://github.com/OpenVoiceOS/mycroft-sj201-dkms/blob/dev/docs/patterns.md) shows what the same names do on a ring of 12 LEDs.
 
