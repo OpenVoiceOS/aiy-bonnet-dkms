@@ -1,56 +1,73 @@
 # Speech
+<!-- agent-hint
+covers: the say file, the sound that each letter makes, the mixer and the LED flashes
+source: driver/aiy-patterns.c:say_parse, driver/aiy-patterns.c:say_step, driver/90-aiy.rules
+generated: no
+verify: python3 docs/check_examples.py
+see: pins.md
+-->
 
-The file `say` makes the buzzer chatter like a toy droid. It does not say real words. The driver turns the letters of a text into short chirps, hisses, clicks and hums. The same text always sounds the same. A read of `say` returns the last text that was written, or an empty line.
+The file `say` makes the buzzer chatter like a toy droid. It does not say real words. The driver turns the letters of a text into short chirps, hisses, clicks and hums. The same text always sounds the same.
+
+## Example
 
 ```bash
-echo "hello there?" > /sys/bus/platform/drivers/aiy-patterns/*/say
+D=$(dirname /sys/bus/platform/drivers/aiy-patterns/*/pattern)
+echo "hello there?" > $D/say
 ```
 
-The file has mode 0640. Members of the group `gpio` can read and write it, and other users cannot, because the last text can be private. The udev rule sets the group `gpio` and adds the group write bit.
+At the default settings, only the vowel chirps, the `?` whistle and the `!` trill sound. To hear the consonants too, turn the drums on:
 
-## Input
+```bash
+echo 1 | sudo tee /sys/module/aiy_patterns/parameters/midi_drums
+```
+
+## The file
+
+The file `say` has mode 0640. The udev rule sets the group `gpio` and adds the group write bit. Thus members of `gpio` can read and write it, and other users cannot. A read returns the last text that was written, or an empty line. It does not tell whether the speech still plays.
 
 - A text has at most 256 bytes. A longer text gives the error `Invalid argument`. One trailing newline does not count.
-- The driver ignores case. It ignores every byte that is not an ASCII letter, a space, or one of the marks `, . ; : ? !`. Digits and non-ASCII bytes make no sound.
-- A new write replaces the text that plays. A write without sound (an empty line or a line of ignored bytes) stops the speech.
+- The driver ignores case. It keeps ASCII letters, spaces and the marks `, . ; : ? !`. A tab or a line break counts as a space.
+- The driver ignores every other byte, such as a digit or a non-ASCII letter. An ignored byte does not split a word.
+- A write replaces the text that plays. A write without sound, such as an empty line, stops the speech.
 
 ## Rules
 
-A word is a run of letters. The driver hashes the lowercase letters of the word with FNV-1a. The hash sets the pitch, the length and the glide direction of each sound in the word, so the same word always sounds the same.
+A word is a run of letters. The driver hashes the lowercase letters of the word with FNV-1a. The hash sets the pitch, the length and the glide direction of its sounds, so the same word sounds the same.
 
 | Letters | Sound | Length | Channel |
 | :--- | :--- | :--- | :--- |
-| A run of `a e i o u y` | One chirp. The pitch depends on the first vowel of the run: `i` 2600 Hz, `y` 2300 Hz, `e` 2000 Hz, `a` 1500 Hz, `o` 1100 Hz, `u` 800 Hz. The hash changes the pitch by up to 10 % and glides it up or down by 30 % | 60 to 140 ms. Each extra vowel in the run adds 10 ms | Melody |
+| A run of `a e i o u y` | One chirp. The first vowel of the run sets the pitch: `i` 2600 Hz, `y` 2300 Hz, `e` 2000 Hz, `a` 1500 Hz, `o` 1100 Hz, `u` 800 Hz. The hash changes the pitch by up to 10 %. The chirp glides from that pitch to a pitch 30 % higher, or from the higher pitch down to it | 60 to 140 ms. Each extra vowel adds 10 ms, up to 140 ms | Melody |
 | `s z c x j`, and `sh` | Hiss: noise from 3000 to 6000 Hz | 20 to 40 ms | Drums |
 | `t k p b d g q` | Click: noise from 200 to 2000 Hz | 8 ms | Drums |
 | `m n l r w v f h` | Hum: a steady tone from 150 to 299 Hz | 30 ms | Drums |
 
 | Mark | Effect |
 | :--- | :--- |
-| space, tab, newline | Pause of 40 ms |
+| space | Pause of 40 ms |
 | `,` | Pause of 120 ms |
 | `.` `;` `:` | Pause of 250 ms |
 | `?` | Rising whistle, 900 Hz to 2700 Hz in 180 ms, then a pause of 250 ms |
-| `!` | Fast trill between 2400 Hz and 3200 Hz in 100 ms, then a pause of 250 ms |
+| `!` | Fast trill between 2400 Hz and 3200 Hz for 100 ms, then a pause of 250 ms |
 
-Pauses do not add up: the longest one wins. Pauses at the start and the end of a text are dropped. Noise uses the same 16-bit LFSR as the MIDI drums and changes pitch every 0.7 ms.
+Pauses do not add up: the longest one wins. The driver drops pauses at the start and the end of a text. Noise comes from a 16-bit LFSR and changes pitch every 0.7 ms.
 
 ## Mixer
 
-Speech plays through the same tone path as the other sounds.
+Speech uses the same volumes as the other sounds ([Buzzer](buzzer.md#volume)).
 
 - Vowel chirps, the whistle and the trill follow `Melody Playback Volume` and `Melody Playback Switch`.
-- Hisses, clicks and hums follow `Drums Playback Volume` and `Drums Playback Switch` (the option `midi_drums`). With the drums switch off, the consonants are silent.
+- Hisses, clicks and hums follow `Drums Playback Volume` and `Drums Playback Switch`. The switch is the option `midi_drums`, which is off by default.
 
-With the switches off, the driver still runs the timing, so the LED flashes.
+The mixer controls exist only with `midi=1`. A muted channel keeps its timing.
 
 ## LED
 
-With `midi_led` set to `note` or `channel`, the button LED flashes with the sounds, while the `pattern` is `off`. With `off`, the LED does not change.
+With `midi_led` set to `note` or `channel`, the button LED flashes with the sounds while `pattern` is `off`. This also works without `midi=1`. With `off`, the LED does not change.
 
 | Sound | Colour |
 | :--- | :--- |
-| Chirp, whistle, trill | `note`: one hue per vowel. `channel`: one hue per word number (16 steps, then they repeat) |
+| Chirp, whistle, trill | `note`: one hue per vowel. `channel`: one hue per word, in 16 steps that repeat |
 | Hiss, click, hum | White at half level |
 | Pause | Off |
 
@@ -58,6 +75,7 @@ With `midi_led` set to `note` or `channel`, the button LED flashes with the soun
 
 ## Buzzer ownership
 
-While a text plays, speech owns the buzzer. Tones of `sound` and MIDI notes do not reach the buzzer, and speech wins. When the text ends, the buzzer is silent. A sound that repeats resumes at its next tick. A MIDI note that is still held sounds again at the next note event.
+While a text plays, speech owns the buzzer. The tones of `sound` and the MIDI notes do not reach it. When the text ends, the buzzer is silent. After the speech, the driver sends a tone only when its pitch differs from the last pitch before the speech. Thus a repeating sound or a held MIDI note with that same pitch stays silent until the pitch changes.
 
-The speech has ended when the PWM of the buzzer is disabled. A read of `say` returns the last text, not the state of the speech.
+---
+[← Buzzer](buzzer.md) · [Home](index.md) · [Pins →](pins.md)
