@@ -32,7 +32,7 @@ A write to a colour, the brightness or the value changes a running pattern at on
 | File | Access | Values | Default | Effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `patterns` | read | names | — | The names of all patterns, separated by spaces |
-| `pattern` | read, write | a name | `off` | The running pattern |
+| `pattern` | read, write | a name | `pulse`, or `off` with `boot_animation=0` | The running pattern |
 | `pattern_color` | read, write | `RRGGBB`, also `#RRGGBB` or `0xRRGGBB` | module option `boot_color` | The main colour |
 | `pattern_color2` | read, write | `RRGGBB`, also `#RRGGBB` or `0xRRGGBB` | `000000` | The second colour |
 | `pattern_period_ms` | read, write | 300 to 20000 | 3000 | The length of one animation cycle |

@@ -14,10 +14,14 @@ This page tells you how to play sounds and MIDI notes on the buzzer of the bonne
 ```bash
 D=$(dirname /sys/bus/platform/drivers/aiy-patterns/*/sound)
 echo ok > $D/sound
+sleep 1
 echo 800 > $D/sound_period_ms
 echo heartbeat > $D/sound
+sleep 4
 echo off > $D/sound
 ```
+
+A write to `sound` replaces the sound that plays, so the example waits between the writes.
 
 ## Hardware
 

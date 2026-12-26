@@ -103,6 +103,11 @@ def module_options():
                              ("docs/buzzer.md", "sound_period_ms", sound)):
         row = re.search(rf"^\| `{name}` \| read, write \| (.+?) \| (.+?) \|", read(page), re.M)
         check(name, row and row.groups(), (f"{lo} to {hi}", want))
+    # probe sets a pattern only with boot_animation
+    probe = re.search(r"if \(boot_animation\) \{[^}]*?p->pattern = PAT_(\w+);", DRIVER).group(1).lower()
+    row = re.search(r"^\| `pattern` \| read, write \| .+? \| (.+?) \|", read("docs/patterns.md"), re.M)
+    check("pattern at driver load", row and row.group(1).replace("`", ""),
+          f"{probe}, or off with boot_animation=0" if c_value("boot_animation") == "1" else "off")
 
 
 def controls():

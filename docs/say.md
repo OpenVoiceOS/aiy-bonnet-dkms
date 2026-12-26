@@ -75,7 +75,7 @@ With `midi_led` set to `note` or `channel`, the button LED flashes with the soun
 
 ## Buzzer ownership
 
-While a text plays, speech owns the buzzer. The tones of `sound` and the MIDI notes do not reach it. When the text ends, the buzzer is silent. A sound that repeats, or a held MIDI note, sounds again only when its pitch changes.
+While a text plays, speech owns the buzzer. The tones of `sound` and the MIDI notes do not reach it. When the text ends, the buzzer is silent. After the speech, the driver sends a tone only when its pitch differs from the last pitch before the speech. Thus a repeating sound or a held MIDI note with that same pitch stays silent until the pitch changes.
 
 ---
 [← Buzzer](buzzer.md) · [Home](index.md) · [Pins →](pins.md)

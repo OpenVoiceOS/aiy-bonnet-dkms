@@ -6,9 +6,9 @@ Linux 6.12 DKMS drivers for the Google AIY Vision Bonnet, with light and tone pa
 
 | Path | Contents |
 | :--- | :--- |
-| `driver/aiy-patterns.c` | Patterns, sounds, boot stages, speech, MIDI synth, all sysfs files |
-| `driver/aiy-io-i2c.c`, `gpio-aiy-io.c`, `pwm-aiy-io.c`, `aiy-adc.c` | The bonnet MCU and its GPIO, PWM and ADC devices |
-| `driver/leds-ktd202x.c` | The KTD2026 LED driver |
+| `driver/aiy-patterns.c` | Patterns, sounds, boot stages, speech, MIDI synth, and the sysfs files of the `aiy-patterns` device |
+| `driver/aiy-io-i2c.c`, `gpio-aiy-io.c`, `pwm-aiy-io.c`, `aiy-adc.c` | The bonnet MCU and its GPIO, PWM and ADC devices. `aiy-io-i2c.c` has the MCU sysfs files, such as `update_firmware` |
+| `driver/leds-ktd202x.c` | The KTD2026 LED driver and its sysfs register files |
 | `driver/aiy-vision.c` | The Myriad 2 vision processor |
 | `driver/Kbuild`, `Makefile`, `dkms.conf` | Build and DKMS registration |
 | `driver/90-aiy.rules` | udev rule: the group `gpio` gets write access |
